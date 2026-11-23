@@ -248,14 +248,18 @@
                             />
                         </label>
                         <UButton
+                            v-for="group in WEIGHT_GROUPS"
+                            :key="group"
                             size="xs"
                             variant="outline"
                             icon="i-lucide-chart-scatter"
-                            :label="$t('whippyflightExploreFront')"
-                            :title="$t('whippyflightExploreFrontHint')"
+                            :label="$t(group === 'yaw' ? 'whippyflightExploreYawFront' : 'whippyflightExploreFront')"
+                            :title="
+                                $t(group === 'yaw' ? 'whippyflightExploreYawFrontHint' : 'whippyflightExploreFrontHint')
+                            "
                             :disabled="!canWork || !store.diagnostics || !pipeline.gainsLoop.value"
-                            :loading="store.busy === 'front'"
-                            @click="pipeline.exploreFront"
+                            :loading="store.busy === 'front' && exploring === group"
+                            @click="explore(group)"
                         />
                         <UButton
                             size="xs"
@@ -278,21 +282,39 @@
                     </div>
                     <WeightControls
                         v-model="store.settings.weights"
-                        :recorded="store.gains ? (store.workspace?.gainsWeights ?? null) : null"
-                        :derived-sigma-rate="activeFront?.derived_sigma_rate ?? null"
-                        :derived-tau-deriv="activeFront?.derived_tau_deriv ?? null"
+                        :recorded="
+                            store.gains && store.workspace?.gainsWeights
+                                ? fullWeights(store.workspace.gainsWeights)
+                                : null
+                        "
+                        :derivative="derivative"
+                        :front-ranges="activeFronts.pitchRoll ? frontRanges(activeFronts.pitchRoll) : null"
+                        :yaw-front-ranges="activeFronts.yaw ? frontRanges(activeFronts.yaw) : null"
+                        :rx-hz="store.airframe?.rx_hz"
                         :disabled="store.busy !== null"
                     />
-                    <FrontPanel
-                        v-if="store.front && store.front.fit === store.activeFit"
-                        :report="store.front"
-                        :current="frontCurrent"
-                        :stale="frontStale"
-                        :disabled="!canWork"
-                        :recompute-disabled="!canWork || !store.diagnostics || !pipeline.gainsLoop.value"
-                        @pick="pipeline.pickFrontPoint"
-                        @recompute="pipeline.exploreFront"
-                    />
+                    <template v-for="group in WEIGHT_GROUPS" :key="group">
+                        <div v-if="activeFronts[group]" class="flex flex-col gap-1">
+                            <span class="text-sm font-semibold">
+                                {{
+                                    $t(
+                                        group === "yaw"
+                                            ? "whippyflightFrontYawTitle"
+                                            : "whippyflightFrontPitchRollTitle",
+                                    )
+                                }}
+                            </span>
+                            <FrontPanel
+                                :report="activeFronts[group]!"
+                                :current="frontCurrent(group)"
+                                :stale="frontStale(group)"
+                                :disabled="!canWork"
+                                :recompute-disabled="!canWork || !store.diagnostics || !pipeline.gainsLoop.value"
+                                @pick="(index) => pipeline.pickFrontPoint(group, index)"
+                                @recompute="explore(group)"
+                            />
+                        </div>
+                    </template>
                     <p v-if="gridStale" class="text-sm text-warning">{{ gridStale }}</p>
                     <p v-if="store.gains && !gainsFromActiveFit" class="text-sm text-warning">
                         {{
@@ -333,7 +355,7 @@
                         <UButton
                             v-if="
                                 (!store.flicks ||
-                                    flicksRetracked ||
+                                    flicksRebraked ||
                                     flicksRefiltered ||
                                     flicksRerated ||
                                     flicksResloped ||
@@ -345,8 +367,8 @@
                             variant="outline"
                             icon="i-lucide-activity"
                             :label="
-                                flicksRetracked
-                                    ? $t('whippyflightRerunFlicks', { lambda: store.stickTracking })
+                                flicksRebraked
+                                    ? $t('whippyflightRerunFlicksBrakeMargin', { pct: store.brakeMarginPct })
                                     : flicksRefiltered
                                       ? store.motorLpfHz
                                           ? $t('whippyflightRerunFlicksMotorLpf', { hz: store.motorLpfHz })
@@ -421,7 +443,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useTranslation } from "i18next-vue";
 import BaseTab from "./BaseTab.vue";
 import UiBox from "@/components/elements/UiBox.vue";
@@ -435,7 +457,8 @@ import FlickRiseControls from "./whippyflight/FlickRiseControls.vue";
 import FlickConditionsControls from "./whippyflight/FlickConditionsControls.vue";
 import WeightControls from "./whippyflight/WeightControls.vue";
 import FrontPanel from "./whippyflight/FrontPanel.vue";
-import { frontIndexOf } from "@/js/whippyflight/front";
+import { frontIndexOf, frontRanges, type FrontReport } from "@/js/whippyflight/front";
+import { fullWeights, WEIGHT_GROUPS, type WeightGroup } from "@/js/whippyflight/weights";
 import { FEEDBACK_TERMS, flownAtRates, sameConditions, sameFeedback } from "@/js/whippyflight/flicks";
 import FlightPicker from "./whippyflight/FlightPicker.vue";
 import { GainSource, useWhippyFlightStore } from "@/stores/whippyflight";
@@ -443,7 +466,7 @@ import { useConnectionStore } from "@/stores/connection";
 import { useWhippyFlightPipeline, type FlowStep } from "@/composables/useWhippyFlightPipeline";
 import { useInterval } from "@/composables/useInterval";
 import { dtMatches } from "@/js/whippyflight/protocol";
-import { GRID_RESOLUTIONS } from "@/js/whippyflight/pipeline";
+import { derivativeTrace, GRID_RESOLUTIONS, type DerivativeTrace } from "@/js/whippyflight/pipeline";
 
 const STATUS_POLL_MS = 2000;
 const FLOW: FlowStep[] = ["setup", "logs", "fit", "gains", "upload"];
@@ -470,15 +493,52 @@ const dragItems = computed(() =>
 
 const gainsFromActiveFit = computed(() => store.workspace?.gainsFit === store.activeFit);
 
-const frontCurrent = computed(() =>
-    store.front && store.workspace?.gainsFit === store.front.fit
-        ? frontIndexOf(store.front, store.workspace.gainsWeights)
-        : -1,
+/** What sets the derivative filter's time constant on the shown fit's airframe. */
+const derivative = ref<DerivativeTrace | null>(null);
+watch(
+    () => {
+        const fit = store.workspace?.fits.find((f) => f.id === store.activeFit && f.hasCoefficients);
+        return [store.settings.workdir, fit?.id, fit?.modified] as const;
+    },
+    async ([workdir, fit]) => {
+        derivative.value = null;
+        if (!workdir || !fit) {
+            return;
+        }
+        try {
+            const trace = await derivativeTrace(workdir, fit);
+            if (fit === store.activeFit) {
+                derivative.value = trace;
+            }
+        } catch (error) {
+            console.warn("[WhippyFlight] derivative filter trace:", error);
+        }
+    },
+    { immediate: true },
 );
-const activeFront = computed(() => (store.front && store.front.fit === store.activeFit ? store.front : null));
-/** Why the front no longer matches the gains "Compute gains" would make, if it doesn't. */
-const frontStale = computed(() => {
-    const front = store.front;
+
+/** The front the last explore click is computing. */
+const exploring = ref<WeightGroup>("pitchRoll");
+function explore(group: WeightGroup): void {
+    exploring.value = group;
+    void pipeline.exploreFront(group);
+}
+
+const activeFronts = computed<Record<WeightGroup, FrontReport | null>>(() => {
+    const shown = (front: FrontReport | null) => (front && front.fit === store.activeFit ? front : null);
+    return { pitchRoll: shown(store.front), yaw: shown(store.yawFront) };
+});
+/** The current gains' point on the shown `group` front; −1 if they aren't on it. */
+function frontCurrent(group: WeightGroup): number {
+    const front = activeFronts.value[group];
+    const recorded = store.workspace?.gainsWeights;
+    return front && recorded && store.workspace?.gainsFit === front.fit
+        ? frontIndexOf(front, fullWeights(recorded))
+        : -1;
+}
+/** Why the shown `group` front no longer matches the gains "Compute gains" would make, if it doesn't. */
+function frontStale(group: WeightGroup): string | undefined {
+    const front = activeFronts.value[group];
     const loop = pipeline.gainsLoop.value;
     if (!front) {
         return undefined;
@@ -486,20 +546,11 @@ const frontStale = computed(() => {
     if (loop && Math.abs(front.dt - loop.dt) > 0.01 * loop.dt) {
         return t("whippyflightFrontStaleLoop", { front: hz(front.dt), now: hz(loop.dt) });
     }
-    if (front.sigma_rate !== store.settings.weights.sigmaRate) {
-        return t("whippyflightFrontStaleRate", {
-            front: front.sigma_rate,
-            now: store.settings.weights.sigmaRate,
-        });
-    }
     if (front.tau_int !== store.settings.weights.tauInt) {
         return t("whippyflightFrontStaleTauInt", { front: front.tau_int, now: store.settings.weights.tauInt });
     }
-    if (front.tau_deriv !== store.settings.weights.tauDeriv) {
-        return t("whippyflightFrontStaleTauDeriv", {
-            front: Number((1e3 * front.tau_deriv).toPrecision(3)),
-            now: Number((1e3 * store.settings.weights.tauDeriv).toPrecision(3)),
-        });
+    if (front.gyro_noise !== store.settings.weights.gyroNoise) {
+        return t(front.gyro_noise ? "whippyflightFrontStaleGyroNoise" : "whippyflightFrontStaleNoGyroNoise");
     }
     const grid = pipeline.gainsGrid.value;
     if (front.resolution == null || front.idle_rps == null) {
@@ -514,7 +565,7 @@ const frontStale = computed(() => {
         });
     }
     return undefined;
-});
+}
 
 const gridItems = GRID_RESOLUTIONS.map((n) => ({
     value: n,
@@ -542,9 +593,9 @@ const gridStale = computed(() => {
     return undefined;
 });
 
-/** Whether the controller settings' stick tracking differs from the one the flicks were flown at. */
-const flicksRetracked = computed(
-    () => !!store.flicks && store.stickTracking !== null && store.stickTracking !== store.flicks.stick_tracking,
+/** Whether the controller settings' brake margin differs from the one the flicks were flown with. */
+const flicksRebraked = computed(
+    () => !!store.flicks && store.brakeMarginPct !== null && store.brakeMarginPct !== store.flicks.brake_margin_pct,
 );
 
 /** Whether the controller settings' motor-speed low-pass differs from the one the flicks were flown with. */

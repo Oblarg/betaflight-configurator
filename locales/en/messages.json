@@ -564,9 +564,17 @@
     "whippyflightMotorSmoothingHint": {
         "message": "Low-pass cutoff on the ESC-reported motor speeds the controller schedules its gains on (0 turns it off). Lower cutoffs pass less telemetry jitter to the motors, which smooths flight most at low throttle; 30–50 Hz suits a whoop. This is separate from Betaflight's rpm_filter_lpf_hz, which only feeds the RPM notch filters. Blackbox logs record it, and fits made from them simulate flicks with it."
     },
-    "whippyflightStickTracking": { "message": "Stick tracking (λ)" },
-    "whippyflightStickTrackingHint": {
-        "message": "Stick smoothing between radio packets. Lower filters out radio jitter; below 1 suits cinematic flying, at a few ms of lag. Higher follows each packet, but rings on sudden jumps and is barely quicker above 8. Stick speed is capped separately, by what the fitted model can follow. Default 8."
+    "whippyflightBatterySmoothing": { "message": "Battery smoothing" },
+    "whippyflightBatterySmoothingHint": {
+        "message": "Low-pass cutoff on the battery voltage the controller converts its motor voltages to throttle with (0 turns it off). It has to follow the pack's sag during a flip: a reading that lags it gives the motors less voltage than planned while they are maxed out, which shows up as overshoot. Separate from Betaflight's vbat_display_lpf_period, which only feeds the OSD and warnings. Default 20 Hz."
+    },
+    "whippyflightBrakeMargin": { "message": "Brake margin" },
+    "whippyflightBrakeMarginHint": {
+        "message": "How much gentler than its jerk limit the stick target eases onto where the stick stopped, in percent. Raise it if the quad overshoots the end of fast rolls and flips because it can't brake as hard as its fit says; the target then starts slowing earlier. 0 brakes at the full limit. Default 0."
+    },
+    "whippyflightDropoutRamp": { "message": "Dropout smoothing" },
+    "whippyflightDropoutRampHint": {
+        "message": "After lost radio packets, the stick ramps to the next packet over the time the lost ones spanned, up to this long, instead of jumping to it. Off (0) jumps. Default 12 ms."
     },
     "whippyflightIdleSpeed": { "message": "Idle speed" },
     "whippyflightIdleSpeedHint": {
@@ -578,7 +586,7 @@
     },
     "whippyflightLogTelemetry": { "message": "Log telemetry" },
     "whippyflightLogTelemetryHint": {
-        "message": "Records the controller's setpoint estimate, feedforward target and voltage, and command scale in the blackbox debug fields (debug_mode WHIPPYFLIGHT). Takes effect after a reboot."
+        "message": "Records one motor's control effort by source in the blackbox debug fields (debug_mode WHIPPYFLIGHT; the motor is whippyflight_debug_motor). The raw RX setpoint, feedforward target and command scale are logged either way. Takes effect after a reboot."
     },
     "whippyflightLogTelemetryReplaces": {
         "message": "Replaces debug_mode {{mode}}."
@@ -764,7 +772,7 @@
     "whippyflightBusy_upload": { "message": "Uploading gains…" },
     "whippyflightBusy_flicks": { "message": "Flying the gains through stick flicks…" },
     "whippyflightRunFlicks": { "message": "Fly stick flicks" },
-    "whippyflightRerunFlicks": { "message": "Fly flicks again at λ {{lambda}}" },
+    "whippyflightRerunFlicksBrakeMargin": { "message": "Fly flicks again at a {{pct}}% brake margin" },
     "whippyflightRerunFlicksRates": { "message": "Fly flicks again at the new rates" },
     "whippyflightFlickRates": { "message": "Flick rates" },
     "whippyflightFlickRatesHint": {
@@ -856,15 +864,15 @@
     "whippyflightFlickDir_pitch_neg": { "message": "Pitch down" },
     "whippyflightFlickDir_yaw_pos": { "message": "Yaw right" },
     "whippyflightFlickDir_yaw_neg": { "message": "Yaw left" },
-    "whippyflightFlickStickTracking": { "message": "Stick tracking λ" },
-    "whippyflightFlickStickTrackingFc": { "message": "(controller settings)" },
-    "whippyflightFlickStickTrackingLog": { "message": "(from the logs)" },
+    "whippyflightFlickBrakeMargin": { "message": "Brake margin" },
+    "whippyflightFlickFromFc": { "message": "(controller settings)" },
+    "whippyflightFlickFromLog": { "message": "(from the logs)" },
     "whippyflightFlickMotorLpf": { "message": "Motor-speed low-pass" },
     "whippyflightFlickMotorLpfHint": {
         "message": "The low-pass on the motor speeds the controller reads (whippyflight_rpm_lpf_hz): from the controller settings when connected, otherwise from the fit's logs."
     },
-    "whippyflightFlickStickTrackingHint": {
-        "message": "The stick tracking these flicks were flown with: the controller settings' value as entered (saved or not) when connected, else the one the logs were flown with."
+    "whippyflightFlickBrakeMarginHint": {
+        "message": "The brake margin these flicks were flown with: the controller settings' value as entered (saved or not) when connected, else the one the logs were flown with."
     },
     "whippyflightFlickDefaultRates": {
         "message": "Flown at Betaflight's default 670°/s: neither a connected flight controller nor the logs gave max rates."
@@ -909,49 +917,75 @@
     },
     "whippyflightWeightFirm": { "message": "Firm" },
     "whippyflightWeightLoose": { "message": "Loose" },
+    "whippyflightWeightsPitchRoll": { "message": "Pitch and roll" },
+    "whippyflightWeightsYaw": { "message": "Yaw" },
     "whippyflightWeightsAdvanced": { "message": "Advanced" },
     "whippyflightWeightsReset": { "message": "Defaults" },
     "whippyflightWeightsChanged": { "message": "Changed since these gains were computed; Compute gains to apply." },
     "whippyflightWeightsAdvancedHint": {
-        "message": "The LQR cost weights: how far each state may stray before it costs as much as a volt of motor command. Smaller holds that state harder. Explore tradeoffs derives rate for this drone; the sliders set the other two."
+        "message": "The LQR cost weights: how far each state may stray before it costs as much as a volt of motor command. Smaller holds that state harder. The derivative is fed back but not weighted."
     },
     "whippyflightSigmaRate": { "message": "σ rate, rot/s" },
-    "whippyflightSigmaDeriv": { "message": "σ derivative, rot/s²" },
     "whippyflightSigmaInt": { "message": "σ integral, rot" },
     "whippyflightTauDeriv": { "message": "τ derivative, ms" },
     "whippyflightTauInt": { "message": "τ integral, s" },
+    "whippyflightFfHorizon": { "message": "Feedforward horizon, ms" },
+    "whippyflightFfHorizonUnderPacket": {
+        "message": "Shorter than the {{packet}} ms between receiver packets: the feedforward pushes on each packet's step"
+    },
     "whippyflightTauHint": {
-        "message": "Time constants of the derivative's low-pass and the integral's leak. Explore tradeoffs derives the derivative's for this drone. The integral's should match how fast the wind changes."
+        "message": "Time constants of the integral's leak and the derivative's low-pass, shared by all axes. The integral's should match how fast the wind changes. The derivative's is the summed mean delay of the shown fit's gyro and D-term low-pass stages, listed above. The feedforward reaches each stick command over its horizon: shorter follows the sticks more tightly but drives the motors harder on every change."
     },
-    "whippyflightExploreFront": { "message": "Explore tradeoffs" },
+    "whippyflightDerivativeGyro": { "message": "Gyro {{kind}} {{hz}} Hz" },
+    "whippyflightDerivativeDterm": { "message": "D-term {{kind}} {{hz}} Hz" },
+    "whippyflightDerivativeDynamic": { "message": "(dynamic to {{max}} Hz, taken at its floor)" },
+    "whippyflightDerivativeSum": { "message": "τ derivative" },
+    "whippyflightDerivativeDefault": { "message": "not in the log; Betaflight's default" },
+    "whippyflightGyroNoise": { "message": "Weigh gyro noise" },
+    "whippyflightGyroNoiseHint": {
+        "message": "Whether the gains are computed against the gyro noise in the fit's logs as well as its turbulence. Without it they're computed as if the gyro were clean; the tradeoffs' roughness still counts the logged noise, so the two can be compared."
+    },
+    "whippyflightExploreFront": { "message": "Pitch/roll tradeoffs" },
     "whippyflightExploreFrontHint": {
-        "message": "Compute gains at a grid of tuning weights and fly each on the fit's plant, to pick from what they trade. Takes several seconds."
+        "message": "Compute gains at a grid of pitch and roll tuning weights, yaw's held, and fly each on the fit's plant, to pick from what they trade. Takes under a minute."
     },
+    "whippyflightExploreYawFront": { "message": "Yaw tradeoffs" },
+    "whippyflightExploreYawFrontHint": {
+        "message": "Compute gains at a grid of yaw tuning weights, pitch and roll's held, and fly each on the fit's plant, to pick from what they trade. Takes a few seconds."
+    },
+    "whippyflightFrontPitchRollTitle": { "message": "Pitch and roll tradeoffs" },
+    "whippyflightFrontYawTitle": { "message": "Yaw tradeoffs" },
     "whippyflightBusy_front": { "message": "Exploring tradeoffs…" },
     "whippyflightFrontResponse": { "message": "Knock recovery vs motor roughness" },
+    "whippyflightFrontRecovery": { "message": "Knock recovery vs delay margin" },
     "whippyflightFrontHold": { "message": "CG-shift hold vs delay margin" },
+    "whippyflightFrontHoldYaw": { "message": "Yaw torque hold vs delay margin" },
     "whippyflightFrontBetterLowerLeft": { "message": "better ↙" },
     "whippyflightFrontBetterUpperLeft": { "message": "better ↖" },
     "whippyflightFrontKick": { "message": "Knock recovery" },
     "whippyflightFrontRough": { "message": "Hover roughness" },
     "whippyflightFrontMargin": { "message": "Delay margin" },
     "whippyflightFrontTrim": { "message": "5% CG shift" },
+    "whippyflightFrontTrimYaw": { "message": "5% yaw torque shift" },
     "whippyflightFrontClick": { "message": "click to use these gains" },
     "whippyflightFrontNote": {
-        "message": "Each of the {{n}} points is a set of gains at τ derivative {{tauDeriv}} ms and τ integral {{tauInt}} s, flown on the fit's plant; {{hidden}} more that don't fly cleanly aren't drawn. Knock recovery is how long a 0.2 rot/s roll knock at hover takes to die out (∫|rate| ÷ knock); hover roughness is what the logs' sensor noise adds to the motor voltages; delay margin and CG shift are as for the flicks. Filled points are each chart's Pareto front: no other point is better on both of its axes. Lines join equal attitude-hold weights on the left and the same stiffness step on the right. Ringed: the current gains."
+        "message": "{{n}} gain sets at τ derivative {{tauDeriv}} ms and τ integral {{tauInt}} s, flown at hover on the fit's plant; {{hidden}} that don't fly cleanly are hidden. Knock recovery: how long a 0.2 rot/s roll knock takes to die out. Roughness: motor voltage noise from the logs' sensor noise. Delay margin: extra gyro delay on pitch and roll the gains still fly cleanly with, up to a cap of 16 loop latencies. CG shift: as for the flicks. Filled: no other point is better on both axes. Lines: equal attitude hold in the knock recovery charts, equal stiffness in the CG-shift chart. Ringed: current gains."
+    },
+    "whippyflightFrontNoteYaw": {
+        "message": "{{n}} gain sets at τ derivative {{tauDeriv}} ms and τ integral {{tauInt}} s, flown at hover on the fit's plant; {{hidden}} that don't fly cleanly are hidden. Knock recovery: how long a 0.2 rot/s yaw knock takes to die out. Roughness: motor voltage noise from the logs' sensor noise. Delay margin: extra gyro delay on yaw the gains still fly cleanly with, up to a cap of 16 loop latencies. Yaw torque shift: the heading a step of 5% of the props' hover drag torque costs before the integral takes it up. Filled: no other point is better on both axes. Lines: equal heading hold in the knock recovery charts, equal stiffness in the torque chart. Ringed: current gains."
     },
     "whippyflightFrontRecompute": { "message": "Recompute" },
     "whippyflightFrontStaleLoop": {
         "message": "This front was computed for {{front}}; gains would now be computed for {{now}}."
     },
-    "whippyflightFrontStaleRate": {
-        "message": "This front was computed with σ rate {{front}} rot/s, not the advanced setting's {{now}} rot/s."
-    },
     "whippyflightFrontStaleTauInt": {
         "message": "This front was computed with τ integral {{front}} s, not the setting's {{now}} s."
     },
-    "whippyflightFrontStaleTauDeriv": {
-        "message": "This front was computed with τ derivative {{front}} ms, not the setting's {{now}} ms."
+    "whippyflightFrontStaleGyroNoise": {
+        "message": "This front was computed with gyro noise weighed; the setting leaves it out."
+    },
+    "whippyflightFrontStaleNoGyroNoise": {
+        "message": "This front was computed without gyro noise weighed; the setting weighs it."
     },
     "whippyflightFrontStaleGrid": {
         "message": "This front was computed over a grid of {{front}} speeds per motor from {{frontIdle}} rev/s idle, not {{now}} from {{nowIdle}}."

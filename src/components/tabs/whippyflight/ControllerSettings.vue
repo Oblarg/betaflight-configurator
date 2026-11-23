@@ -43,20 +43,62 @@
                     <span class="text-xs text-dimmed">{{ $t("whippyflightMotorSmoothingHint") }}</span>
                 </template>
 
-                <template v-if="has.stickTracking">
-                    <span class="text-dimmed">{{ $t("whippyflightStickTracking") }}</span>
-                    <UInputNumber
-                        v-model="draft.stickTracking"
-                        :min="lambdaOf(infos.stickTracking?.min) ?? 0.01"
-                        :max="lambdaOf(infos.stickTracking?.max)"
-                        :step="draft.stickTracking < 1 ? 0.05 : 1"
-                        :step-snapping="false"
-                        :format-options="{ useGrouping: false, maximumFractionDigits: 2 }"
-                        :disabled="saving"
-                        size="xs"
-                        class="w-24"
-                    />
-                    <span class="text-xs text-dimmed">{{ $t("whippyflightStickTrackingHint") }}</span>
+                <template v-if="has.vbatLpfHz">
+                    <span class="text-dimmed">{{ $t("whippyflightBatterySmoothing") }}</span>
+                    <div class="flex items-center gap-1">
+                        <UInputNumber
+                            v-model="draft.vbatLpfHz"
+                            :min="0"
+                            :max="infos.vbatLpfHz?.max ?? undefined"
+                            :step="5"
+                            :format-options="{ useGrouping: false }"
+                            :disabled="saving"
+                            size="xs"
+                            class="w-24"
+                        />
+                        <span class="text-xs text-dimmed w-6">{{
+                            draft.vbatLpfHz ? "Hz" : $t("whippyflightOff")
+                        }}</span>
+                    </div>
+                    <span class="text-xs text-dimmed">{{ $t("whippyflightBatterySmoothingHint") }}</span>
+                </template>
+
+                <template v-if="has.brakeMargin">
+                    <span class="text-dimmed">{{ $t("whippyflightBrakeMargin") }}</span>
+                    <div class="flex items-center gap-1">
+                        <UInputNumber
+                            v-model="draft.brakeMargin"
+                            :min="0"
+                            :max="infos.brakeMargin?.max ?? undefined"
+                            :step="5"
+                            :format-options="{ useGrouping: false }"
+                            :disabled="saving"
+                            size="xs"
+                            class="w-24"
+                        />
+                        <span class="text-xs text-dimmed w-6">%</span>
+                    </div>
+                    <span class="text-xs text-dimmed">{{ $t("whippyflightBrakeMarginHint") }}</span>
+                </template>
+
+                <template v-if="has.dropoutRampMs">
+                    <span class="text-dimmed">{{ $t("whippyflightDropoutRamp") }}</span>
+                    <div class="flex items-center gap-1">
+                        <UInputNumber
+                            v-model="draft.dropoutRampMs"
+                            :min="0"
+                            :max="infos.dropoutRampMs?.max ?? undefined"
+                            :step="1"
+                            :format-options="{ useGrouping: false }"
+                            :disabled="saving"
+                            size="xs"
+                            class="w-24"
+                        />
+                        <span class="text-xs text-dimmed w-6">{{
+                            draft.dropoutRampMs ? "ms" : $t("whippyflightOff")
+                        }}</span>
+                    </div>
+                    <span class="text-xs text-dimmed">{{ $t("whippyflightDropoutRampHint") }}</span>
                 </template>
 
                 <template v-if="has.idleRps">
@@ -138,7 +180,6 @@ import {
     ArmingCheck,
     CONTROLLER_SETTINGS,
     FIX_SETTINGS,
-    STICK_TRACKING_SCALE,
     WHIPPYFLIGHT_DEBUG_MODE,
     failingChecks,
     type CheckItem,
@@ -158,7 +199,9 @@ const KEYS = Object.keys(CONTROLLER_SETTINGS) as ControllerSettingKey[];
 interface Draft {
     enabled: boolean;
     motorLpfHz: number;
-    stickTracking: number;
+    vbatLpfHz: number;
+    brakeMargin: number;
+    dropoutRampMs: number;
     idleRps: number;
     motorPoles: number;
     logTelemetry: boolean;
@@ -175,7 +218,9 @@ const loaded = ref(false);
 const draft = reactive<Draft>({
     enabled: true,
     motorLpfHz: 0,
-    stickTracking: 8,
+    vbatLpfHz: 0,
+    brakeMargin: 0,
+    dropoutRampMs: 0,
     idleRps: 0,
     motorPoles: 14,
     logTelemetry: false,
@@ -197,7 +242,9 @@ function stored(): Draft {
     return {
         enabled: values.value[CONTROLLER_SETTINGS.enabled.name] === "ON",
         motorLpfHz: num("motorLpfHz"),
-        stickTracking: num("stickTracking") / STICK_TRACKING_SCALE,
+        vbatLpfHz: num("vbatLpfHz"),
+        brakeMargin: num("brakeMargin"),
+        dropoutRampMs: num("dropoutRampMs"),
         idleRps: num("idleRps"),
         motorPoles: num("motorPoles"),
         logTelemetry: values.value[CONTROLLER_SETTINGS.logTelemetry.name] === WHIPPYFLIGHT_DEBUG_MODE,
@@ -216,7 +263,9 @@ function asSettings(d: Draft): Record<ControllerSettingKey, string | number> {
     return {
         enabled: d.enabled ? "ON" : "OFF",
         motorLpfHz: d.motorLpfHz ?? 0,
-        stickTracking: Math.round(d.stickTracking * STICK_TRACKING_SCALE),
+        vbatLpfHz: d.vbatLpfHz ?? 0,
+        brakeMargin: d.brakeMargin ?? 0,
+        dropoutRampMs: d.dropoutRampMs ?? 0,
         idleRps: d.idleRps ?? 0,
         motorPoles: d.motorPoles,
         logTelemetry: d.logTelemetry ? WHIPPYFLIGHT_DEBUG_MODE : otherDebugMode.value || "NONE",
@@ -238,11 +287,6 @@ const needsReboot = computed(
 );
 
 const checks = computed(() => failingChecks(props.status, values.value));
-
-/** A `whippyflight_stick_tracking` bound as λ. */
-function lambdaOf(setting: number | null | undefined): number | undefined {
-    return setting == null ? undefined : setting / STICK_TRACKING_SCALE;
-}
 
 async function load(): Promise<void> {
     const names = [...KEYS.map((k) => CONTROLLER_SETTINGS[k].name), ...FIX_SETTINGS];
@@ -323,10 +367,13 @@ function fixLabel(item: CheckItem): string {
     });
 }
 
-// The flicks fly the stick tracking entered here, so its effect shows before it is saved.
+// The flicks fly the brake margin entered here, so its effect shows before it is saved.
 watch(
-    () => (loaded.value && has.value.stickTracking && draft.stickTracking > 0 ? draft.stickTracking : null),
-    (lambda) => (store.stickTracking = lambda),
+    () =>
+        loaded.value && has.value.brakeMargin && Number.isFinite(draft.brakeMargin)
+            ? Math.max(0, draft.brakeMargin)
+            : null,
+    (pct) => (store.brakeMarginPct = pct),
     { immediate: true },
 );
 
@@ -354,7 +401,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
-    store.stickTracking = null;
+    store.brakeMarginPct = null;
     store.motorLpfHz = null;
     store.idleRps = null;
 });

@@ -75,6 +75,7 @@ describe("WhippyFlight protocol", () => {
         const info = parseGainBlob(blob);
         expect(info).toMatchObject({ size: blob.length, version: 7, resolution: 3, feedforwardHorizon: 8 });
         expect("dt" in info && info.dt).toBeCloseTo(0.0003125, 9);
+        expect("derivativeTau" in info && info.derivativeTau).toBeCloseTo(0.006, 9);
     });
 
     it("names what is wrong with a bad blob", () => {

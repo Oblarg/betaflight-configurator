@@ -55,7 +55,7 @@ import {
 } from "@/js/whippyflight/flicks";
 import type { FrontReport } from "@/js/whippyflight/front";
 import type { GainBlobInfo } from "@/js/whippyflight/protocol";
-import { DEFAULT_WEIGHTS, type Weights } from "@/js/whippyflight/weights";
+import { DEFAULT_WEIGHTS, fullWeights, type Weights } from "@/js/whippyflight/weights";
 import { get as getConfig, set as setConfig } from "@/js/ConfigStorage";
 import { useConnectionStore } from "./connection";
 
@@ -120,6 +120,9 @@ function integralInRotations(stored: Partial<WhippyFlightSettings>): Partial<Whi
     const tauInt = typeof weights.tauInt === "number" ? weights.tauInt : DEFAULT_WEIGHTS.tauInt;
     return { ...stored, weights: { ...weights, sigmaInt: weights.sigmaInt * tauInt } as Weights };
 }
+
+/** The defaults without yaw's, which settings saved before yaw had its own take from pitch and roll's. */
+const { yawSigmaRate: _r, yawSigmaInt: _i, ...DEFAULT_PITCH_ROLL } = DEFAULT_WEIGHTS;
 
 /** `stored` with the rates of settings saved in degrees in rotations. */
 function inRotations(stored: Partial<WhippyFlightSettings>): Partial<WhippyFlightSettings> {
@@ -239,14 +242,15 @@ export const useWhippyFlightStore = defineStore("whippyflight", () => {
     const gains = ref<{ info: GainBlobInfo; bytes: Uint8Array } | null>(null);
     /** The gains flown through stick flicks; shallow, the traces are large. */
     const flicks = shallowRef<FlickReport | null>(null);
-    /** Stick tracking (λ) as entered in the controller settings, saved or not; null without them. */
-    const stickTracking = ref<number | null>(null);
+    /** The brake margin, percent, as entered in the controller settings, saved or not; null without them. */
+    const brakeMarginPct = ref<number | null>(null);
     /** The motor-speed low-pass, Hz (0 for off), as entered in the controller settings, saved or not; null without them. */
     const motorLpfHz = ref<number | null>(null);
     /** Idle speed, rev/s, as entered in the controller settings, saved or not; null without them. */
     const idleRps = ref<number | null>(null);
-    /** The active fit's Pareto front, once computed. */
+    /** The active fit's pitch/roll and yaw Pareto fronts, once computed. */
     const front = shallowRef<FrontReport | null>(null);
+    const yawFront = shallowRef<FrontReport | null>(null);
     const output = ref<OutputLine[]>([]);
     const busy = ref<PipelineStep | null>(null);
     /** Fraction of the running step done, 0–1, when it can tell. */
@@ -266,7 +270,7 @@ export const useWhippyFlightStore = defineStore("whippyflight", () => {
     const settings = reactive<WhippyFlightSettings>({
         ...DEFAULT_SETTINGS,
         ...stored,
-        weights: { ...DEFAULT_WEIGHTS, ...stored.weights },
+        weights: fullWeights({ ...DEFAULT_PITCH_ROLL, ...stored.weights }),
         resolution: GRID_RESOLUTIONS.includes(stored.resolution as GridResolution)
             ? (stored.resolution as GridResolution)
             : DEFAULT_SETTINGS.resolution,
@@ -288,7 +292,7 @@ export const useWhippyFlightStore = defineStore("whippyflight", () => {
             if (!valid) {
                 supported.value = null;
                 status.value = null;
-                stickTracking.value = null;
+                brakeMarginPct.value = null;
                 motorLpfHz.value = null;
                 idleRps.value = null;
             }
@@ -409,10 +413,11 @@ export const useWhippyFlightStore = defineStore("whippyflight", () => {
         diagnostics,
         gains,
         flicks,
-        stickTracking,
+        brakeMarginPct,
         motorLpfHz,
         idleRps,
         front,
+        yawFront,
         output,
         busy,
         progress,

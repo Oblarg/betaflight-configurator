@@ -40,15 +40,11 @@
                     report.trim_deg === null ? "–" : `${report.trim_deg.toFixed(1)}°`
                 }}</span>
             </span>
-            <span class="flex gap-1" :title="$t('whippyflightFlickStickTrackingHint')">
-                <span class="text-dimmed">{{ $t("whippyflightFlickStickTracking") }}</span>
-                <span class="tabular-nums">{{ report.stick_tracking }}</span>
+            <span class="flex gap-1" :title="$t('whippyflightFlickBrakeMarginHint')">
+                <span class="text-dimmed">{{ $t("whippyflightFlickBrakeMargin") }}</span>
+                <span class="tabular-nums">{{ report.brake_margin_pct }}%</span>
                 <span class="text-dimmed">{{
-                    $t(
-                        report.stick_tracking_from === "fc"
-                            ? "whippyflightFlickStickTrackingFc"
-                            : "whippyflightFlickStickTrackingLog",
-                    )
+                    $t(report.brake_margin_from === "fc" ? "whippyflightFlickFromFc" : "whippyflightFlickFromLog")
                 }}</span>
             </span>
             <span class="flex gap-1" :title="$t('whippyflightFlickMotorLpfHint')">
@@ -57,11 +53,7 @@
                     report.motor_lpf_hz ? `${report.motor_lpf_hz} Hz` : $t("whippyflightOff")
                 }}</span>
                 <span class="text-dimmed">{{
-                    $t(
-                        report.motor_lpf_from === "fc"
-                            ? "whippyflightFlickStickTrackingFc"
-                            : "whippyflightFlickStickTrackingLog",
-                    )
+                    $t(report.motor_lpf_from === "fc" ? "whippyflightFlickFromFc" : "whippyflightFlickFromLog")
                 }}</span>
             </span>
             <span

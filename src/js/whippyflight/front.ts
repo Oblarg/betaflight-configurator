@@ -20,47 +20,65 @@
  */
 
 /**
- * A fit's Pareto front: gains computed over a grid of σ_deriv and σ_int at the time constants
- * derived for the fit (front_wfg.py), each flown on the fit's plant for what the weights trade
- * (the controller crate's `sim::margin`).
+ * A fit's Pareto fronts: gains computed over a grid of one group's σ_rate and σ_int, the other
+ * group held, at the fit's derivative time constant, each flown on the fit's plant for what the
+ * weights trade on that group's axes (the sim crate's `margin`).
  */
 
-import type { TimeConstants, Weights } from "./weights";
+import {
+    DEFAULT_WEIGHTS,
+    GROUP_KEYS,
+    sameTimeConstants,
+    type TimeConstants,
+    type WeightGroup,
+    type WeightRange,
+    type Weights,
+} from "./weights";
 
-export const FRONT_VERSION = 2;
+export const FRONT_VERSION = 8;
 
 /** One point of the front (`whippyflight.rs` FrontPoint). */
 export interface FrontPoint {
-    sigma_deriv: number;
+    sigma_rate: number;
     sigma_int: number;
-    /** Its [σ_deriv level, σ_int level] on the grid. */
+    /** Its [σ_rate level, σ_int level] on the grid. */
     grid: [number, number];
-    /** How long a roll knock takes to die out, ∫|rate| / knock, ms. */
+    /** How long a knock on the group's axis (roll, or yaw) takes to die out, ∫|rate| / knock, ms. */
     kick_iae_ms: number;
     /** Motor roughness the fit's sensor noise causes at hover, V; null without its noise. */
     rough_v: number | null;
-    /** Extra gyro delay the gains tolerate, ms; −1 if they don't fly cleanly even without. */
+    /** Extra gyro delay on the group's axes the gains tolerate, ms; −1 if they don't fly cleanly even without. */
     delay_margin_ms: number;
-    /** Attitude a 5% CG shift costs before the integral takes it up, deg. */
+    /** Attitude a 5% CG shift (pitch), or yaw torque shift, costs before the integral takes it up, deg. */
     trim_deg: number;
 }
 
-/** `fits/<fit>/front/scores.json`. */
+/** One group's excursions, as a front holds them. */
+export interface Excursions {
+    sigma_rate: number;
+    sigma_int: number;
+}
+
+/** `fits/<fit>/front/scores.json`, or `yaw_front/`'s. */
 export interface FrontReport {
     version: number;
     fit: string;
-    /** The loop period, s, σ_rate and time constants, s, every point's gains were computed for. */
+    group: WeightGroup;
+    /** The other group's excursions, held while this one's were searched. */
+    held: Excursions | null;
+    /** The loop period and the time constants, s, every point's gains were computed for; τ_deriv the fit's. */
     dt: number;
-    sigma_rate: number;
-    /** σ_rate, rot/s, derived at this front's τ_int, dt and grid; absent from older fronts. */
-    derived_sigma_rate?: number | null;
     tau_deriv: number;
     tau_int: number;
-    /** τ_deriv, s, derived at this front's σ_rate, τ_int, dt and grid; absent from older fronts. */
-    derived_tau_deriv?: number | null;
+    /** The feedforward horizon, s; absent from fronts that predate recording it. */
+    ff_horizon?: number;
     /** The grid they were scheduled over (`Grid`); absent from fronts computed before it was recorded. */
     resolution?: number | null;
     idle_rps?: number | null;
+    /** Whether the gains are the structured LQR's; absent from fronts that predate it. */
+    structured?: boolean;
+    /** Whether the LQR weighed the fit's gyro noise. */
+    gyro_noise: boolean;
     /** Whether the fit's gyro filters were modeled; the measures are without them if not. */
     gyro_filters: boolean;
     max_margin_ms: number;
@@ -110,65 +128,43 @@ export function paretoOptimal(points: FrontPoint[], measures: FrontMeasure[] = F
     return points.map((p) => !points.some((q) => q !== p && dominates(q, p, measures)));
 }
 
-/** The point with weights `weights`, if the front has them. */
+/** The point with weights `weights` in the front's group, if the front has them. */
 export function frontIndexOf(report: FrontReport, weights: Weights | null): number {
+    const keys = GROUP_KEYS[report.group];
     if (
         !weights ||
-        weights.sigmaRate !== report.sigma_rate ||
-        weights.tauDeriv !== report.tau_deriv ||
-        weights.tauInt !== report.tau_int
+        !sameTimeConstants(weights, frontTimeConstants(report)) ||
+        weights.gyroNoise !== report.gyro_noise
     ) {
         return -1;
     }
-    return report.points.findIndex((p) => p.sigma_deriv === weights.sigmaDeriv && p.sigma_int === weights.sigmaInt);
+    return report.points.findIndex((p) => p.sigma_rate === weights[keys.rate] && p.sigma_int === weights[keys.int]);
 }
 
-/** Whether the front was computed at τ_int of `weights`, `grid` and loop period `dt`, s (null: not known yet). */
-function sameSettings(
-    report: FrontReport,
-    weights: Weights,
-    grid: { resolution: number; idleRps: number },
-    dt: number | null,
-): boolean {
-    return (
-        report.tau_int === weights.tauInt &&
-        report.resolution === grid.resolution &&
-        report.idle_rps === grid.idleRps &&
-        (dt === null || Math.abs(report.dt - dt) <= 0.01 * dt)
-    );
-}
-
-/** @returns the front's derived σ_rate, rot/s, if it was derived at these settings (as `sameSettings`); else null. */
-export function derivedSigmaRate(
-    report: FrontReport,
-    weights: Weights,
-    grid: { resolution: number; idleRps: number },
-    dt: number | null,
-): number | null {
-    return sameSettings(report, weights, grid, dt) ? (report.derived_sigma_rate ?? null) : null;
-}
-
-/** @returns the front's derived τ_deriv, s, if it was derived at these settings and σ_rate of `weights`; else null. */
-export function derivedTauDeriv(
-    report: FrontReport,
-    weights: Weights,
-    grid: { resolution: number; idleRps: number },
-    dt: number | null,
-): number | null {
-    return report.sigma_rate === weights.sigmaRate && sameSettings(report, weights, grid, dt)
-        ? (report.derived_tau_deriv ?? null)
-        : null;
+/** The slider spans the front searched, per swept weight; null for a weight it holds at one value. */
+export function frontRanges(report: FrontReport): Record<"sigmaRate" | "sigmaInt", WeightRange | null> {
+    const span = (values: number[]): WeightRange | null => {
+        const [lo, hi] = [Math.min(...values), Math.max(...values)];
+        return lo > 0 && hi > lo ? [lo, hi] : null;
+    };
+    return {
+        sigmaRate: span(report.points.map((p) => p.sigma_rate)),
+        sigmaInt: span(report.points.map((p) => p.sigma_int)),
+    };
 }
 
 export function frontTimeConstants(report: FrontReport): TimeConstants {
-    return { tauDeriv: report.tau_deriv, tauInt: report.tau_int };
+    return { tauInt: report.tau_int, ffHorizon: report.ff_horizon ?? DEFAULT_WEIGHTS.ffHorizon };
 }
 
-export function frontWeights(report: FrontReport, point: FrontPoint): Weights {
+/** `weights` with the front's group at `point`, at the front's time constants and noise. */
+export function frontWeights(report: FrontReport, point: FrontPoint, weights: Weights): Weights {
+    const keys = GROUP_KEYS[report.group];
     return {
-        sigmaRate: report.sigma_rate,
-        sigmaDeriv: point.sigma_deriv,
-        sigmaInt: point.sigma_int,
+        ...weights,
+        [keys.rate]: point.sigma_rate,
+        [keys.int]: point.sigma_int,
         ...frontTimeConstants(report),
+        gyroNoise: report.gyro_noise,
     };
 }

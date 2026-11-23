@@ -79,7 +79,7 @@ export interface FlickResult {
 }
 
 /** The {@link FlickReport} layout this reads; older files are flown again. */
-export const FLICKS_VERSION = 18;
+export const FLICKS_VERSION = 19;
 
 /** The longest motor-command or speed-telemetry delay the flicks can be asked to fly, ms. */
 export const MAX_FLICK_DELAY_MS = 20;
@@ -251,11 +251,11 @@ export interface FlickReport {
     jerk: number;
     /** Where the amplitudes, the full-stick rates, came from. */
     rates_from: FlickRatesSource | "default";
-    /** The stick estimator's tracking index (λ) flown. */
-    stick_tracking: number;
+    /** The stick target's brake margin flown, percent. */
+    brake_margin_pct: number;
     /** Where it came from: the settings panel ("fc") or the fit's blackbox header ("log"). */
-    stick_tracking_from: RatesSource;
-    /** The motor-speed low-pass flown, Hz (0 for off), and where it came from, as `stick_tracking_from`. */
+    brake_margin_from: RatesSource;
+    /** The motor-speed low-pass flown, Hz (0 for off), and where it came from, as `brake_margin_from`. */
     motor_lpf_hz: number;
     motor_lpf_from: RatesSource;
     /**

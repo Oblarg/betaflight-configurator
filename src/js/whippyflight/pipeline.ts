@@ -22,9 +22,9 @@
 /**
  * The desktop side of the WhippyFlight tuning pipeline: `src-tauri/src/whippyflight.rs`.
  *
- * The regression and gain computation are Python scripts that only the Tauri shell can run, so
- * every function here needs `isTauriDesktop()`. Files live at fixed paths in one working
- * directory; see the Rust module for the layout.
+ * The regression runs as Python scripts and the gain computation in the shell itself, both of
+ * which only the Tauri shell can do, so every function here needs `isTauriDesktop()`. Files live
+ * at fixed paths in one working directory; see the Rust module for the layout.
  */
 
 import { invoke } from "@tauri-apps/api/core";
@@ -41,7 +41,7 @@ import {
     type FlickReport,
     type MaxRates,
 } from "./flicks";
-import type { Weights } from "./weights";
+import type { RecordedWeights, WeightGroup, Weights } from "./weights";
 import { FRONT_VERSION, type FrontReport } from "./front";
 
 export interface Toolchain {
@@ -73,8 +73,9 @@ export interface FitRun {
     turbulence: TurbulenceSpec | null;
     /** The latency it measured; null for a fit without it (flown as none). */
     latency: Latency | null;
-    /** Whether its Pareto front has been computed and scored ({@link scoreFront}). */
+    /** Whether its pitch/roll and its yaw Pareto fronts have been computed and scored ({@link scoreFront}). */
     hasFront: boolean;
+    hasYawFront: boolean;
     plots: string[];
     /** When its coefficients were written, ms since the epoch; 0 if they weren't. */
     modified: number;
@@ -89,7 +90,7 @@ export interface Workspace {
     /** The fit the gains were computed from. */
     gainsFit: string | null;
     /** The weights the gains were computed with; null for gains computed before they were recorded. */
-    gainsWeights: Weights | null;
+    gainsWeights: RecordedWeights | null;
     /** Whether the gains have been flown through stick flicks ({@link flyFlicks}). */
     hasFlicks: boolean;
     /** PNGs of the flicks in `gains/plots`. */
@@ -126,6 +127,8 @@ export interface StickRates {
 export interface Airframe {
     /** The PID loop rate the logs were recorded at. */
     loop_hz?: number | null;
+    /** The rate the receiver's packets arrived at. */
+    rx_hz?: number | null;
     stick_rates?: StickRates | null;
     /** The whippyflight_idle_rps the logs were recorded with, rev/s; 0 for none. */
     idle_rps?: number | null;
@@ -141,10 +144,10 @@ export type GridResolution = 3 | 4;
 
 export const GRID_RESOLUTIONS: readonly GridResolution[] = [3, 4];
 
-/** The motor-speed grid gen_wfg schedules the gains over. */
+/** The motor-speed grid the gains are scheduled over. */
 export interface Grid {
     resolution: GridResolution;
-    /** The FC's whippyflight_idle_rps, rev/s, where the grid starts when above gen_wfg's minimum; 0 for none. */
+    /** The FC's whippyflight_idle_rps, rev/s, where the grid starts when above the design's minimum; 0 for none. */
     idleRps: number;
 }
 
@@ -157,21 +160,10 @@ export type Job =
     /** Extract the sensor noise of `flight` (a spec) into `fits/<fit>/noise.bin`. */
     | { kind: "noise"; fit: string; flight: string }
     /**
-     * Compute gains over a grid of σ_deriv and σ_int into `fits/<fit>/front`; `dt` as gen's.
-     * `sigmaRate`, `tauDeriv` null: derive it; `derivedSigmaRate`, `derivedTauDeriv` (with the
-     * given one) its earlier derivation at the same settings, kept instead of deriving it again.
+     * Compute gains over a grid of `group`'s σ_rate and σ_int into `fits/<fit>/front` (pitch/roll)
+     * or `fits/<fit>/yaw_front`, the other group held at `weights`, at their τ_int; `dt` as gen's.
      */
-    | {
-          kind: "front";
-          dt: number | null;
-          fit: string;
-          sigmaRate: number | null;
-          derivedSigmaRate: number | null;
-          tauInt: number;
-          tauDeriv: number | null;
-          derivedTauDeriv: number | null;
-          grid: Grid;
-      }
+    | { kind: "front"; dt: number | null; fit: string; group: WeightGroup; weights: Weights; grid: Grid }
     /** Plot `fits/<fit>/diagnostics.json` into `fits/<fit>/plots`. */
     | { kind: "fitPlots"; fit: string }
     /** Plot `gains/flicks.json` into `gains/plots`. */
@@ -266,20 +258,42 @@ export function readFlightIndex(workdir: string): Promise<FlightIndex> {
     return readJson<FlightIndex>(workdir, FLIGHT_INDEX_FILE);
 }
 
+/** The directory under `fits/<fit>` a group's front lives in. */
+export const FRONT_DIRS: Record<WeightGroup, string> = { pitchRoll: "front", yaw: "yaw_front" };
+
 /** @returns null for a report of an older layout */
-export async function readFront(workdir: string, fit: string): Promise<FrontReport | null> {
-    const report = await readJson<FrontReport>(workdir, `fits/${fit}/front/scores.json`);
-    return report.version === FRONT_VERSION ? report : null;
+export async function readFront(workdir: string, fit: string, group: WeightGroup): Promise<FrontReport | null> {
+    const report = await readJson<FrontReport>(workdir, `fits/${fit}/${FRONT_DIRS[group]}/scores.json`);
+    return report.version === FRONT_VERSION && report.group === group ? report : null;
 }
 
-/** Fly every gain set of a fit's front (the "front" job's) for what it trades; writes its scores. */
-export function scoreFront(workdir: string, fit: string): Promise<FrontReport> {
-    return invoke<FrontReport>("whippyflight_front", { workdir, fit });
+/** Fly every gain set of a fit's front of `group` (the "front" job's) for what it trades; writes its scores. */
+export function scoreFront(workdir: string, fit: string, group: WeightGroup): Promise<FrontReport> {
+    return invoke<FrontReport>("whippyflight_front", { workdir, fit, group });
 }
 
-/** Make point `index` of a fit's front the gains, as if computed with its weights. */
-export function applyFrontPoint(workdir: string, fit: string, index: number): Promise<void> {
-    return invoke("whippyflight_use_front", { workdir, fit, index });
+/** One low-pass stage between the rate and the controller's derivative (`whippyflight.rs` DerivativeStage). */
+export interface DerivativeStage {
+    source: "gyro" | "dterm";
+    /** The stage's type and cutoff, Hz. */
+    kind: string;
+    cutoff: number;
+    /** The top of its dynamic range, Hz, where it has one; it's held at its cutoff. */
+    max_cutoff: number | null;
+    /** Whether the fit recorded it; a default stands in if not. */
+    recorded: boolean;
+    /** Its mean delay, s. */
+    delay: number;
+}
+
+/** What sets the derivative filter's time constant on a fit's airframe: the sum of its stages' delays, s. */
+export interface DerivativeTrace {
+    tau: number;
+    stages: DerivativeStage[];
+}
+
+export function derivativeTrace(workdir: string, fit: string): Promise<DerivativeTrace> {
+    return invoke<DerivativeTrace>("whippyflight_derivative", { workdir, fit });
 }
 
 /** @returns null for a report of an older layout */
@@ -290,7 +304,7 @@ export async function readFlicks(workdir: string): Promise<FlickReport | null> {
 
 /**
  * Fly the computed gains through a full-stick flick each way per axis on the plant of the fit they
- * came from, to `maxRates` (Betaflight's defaults if null), with stick tracking `stickTracking`
+ * came from, to `maxRates` (Betaflight's defaults if null), with brake margin `brakeMarginPct`
  * and motor-speed low-pass `motorLpfHz` (the fit's logged values if null) and sticks no faster than `minRiseMs` (as fast as the target
  * limits allow if null), with the feedback gains `feedback` keeps (all if null), in `conditions`
  * (the defaults if null); writes {@link FLICKS_FILE}.
@@ -298,7 +312,7 @@ export async function readFlicks(workdir: string): Promise<FlickReport | null> {
 export function flyFlicks(
     workdir: string,
     maxRates: { rps: MaxRates; from: FlickRatesSource } | null,
-    stickTracking: number | null = null,
+    brakeMarginPct: number | null = null,
     motorLpfHz: number | null = null,
     minRiseMs: number | null = null,
     feedback: FlickFeedback | null = null,
@@ -307,7 +321,7 @@ export function flyFlicks(
     return invoke<FlickReport>("whippyflight_flicks", {
         workdir,
         maxRates,
-        stickTracking,
+        brakeMarginPct,
         motorLpfHz,
         minRiseMs,
         feedback,

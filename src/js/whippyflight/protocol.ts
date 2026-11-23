@@ -151,6 +151,8 @@ export interface GainBlobInfo {
     minRps: number;
     maxRps: number;
     dt: number;
+    /** The derivative's low-pass time constant, s. */
+    derivativeTau: number;
 }
 
 export type GainBlobError = "too_short" | "bad_magic" | "bad_size" | "bad_checksum";
@@ -185,6 +187,7 @@ export function parseGainBlob(bytes: Uint8Array): GainBlobInfo | { error: GainBl
         minRps: view.getFloat32(8, true),
         maxRps: view.getFloat32(0x0c, true),
         dt: view.getFloat32(0x10, true),
+        derivativeTau: view.getFloat32(0x18, true),
     };
 }
 

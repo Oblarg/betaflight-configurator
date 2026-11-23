@@ -12,7 +12,10 @@
             />
         </p>
         <p v-if="!report.gyro_filters" class="text-sm text-warning">{{ $t("whippyflightFrontNoFilters") }}</p>
-        <div class="grid gap-3 grid-cols-1 md:grid-cols-2">
+        <div
+            class="grid gap-3 grid-cols-1"
+            :class="charts.length > 2 ? 'md:grid-cols-2 xl:grid-cols-3' : 'md:grid-cols-2'"
+        >
             <FrontScatter
                 v-for="chart in charts"
                 :key="chart.title"
@@ -30,9 +33,7 @@
         </div>
         <p class="text-sm tabular-nums min-h-5">
             <template v-if="shown">
-                <span class="font-mono text-dimmed">
-                    σ_deriv {{ shown.sigma_deriv }} · σ_int {{ shown.sigma_int }}
-                </span>
+                <span class="font-mono text-dimmed"> σ_rate {{ shown.sigma_rate }} · σ_int {{ shown.sigma_int }} </span>
                 — {{ describe(shown) }}
                 <span v-if="pickable && hovered !== null && hovered !== current" class="text-dimmed">
                     · {{ $t("whippyflightFrontClick") }}
@@ -41,7 +42,7 @@
         </p>
         <p class="text-xs text-dimmed">
             {{
-                $t("whippyflightFrontNote", {
+                $t(yaw ? "whippyflightFrontNoteYaw" : "whippyflightFrontNote", {
                     n: flyable.length,
                     hidden: report.points.length - flyable.length,
                     tauDeriv: Number((1e3 * report.tau_deriv).toPrecision(3)),
@@ -72,6 +73,7 @@ const emit = defineEmits<{ pick: [index: number]; recompute: [] }>();
 const { t } = useTranslation();
 const hovered = ref<number | null>(null);
 const pickable = computed(() => !props.disabled && !props.stale);
+const yaw = computed(() => props.report.group === "yaw");
 const shown = computed(() => props.report.points[hovered.value ?? props.current] as FrontPoint | undefined);
 const hasRoughness = computed(() => props.report.points.every((p) => p.rough_v !== null));
 
@@ -81,14 +83,14 @@ const labels = computed<Record<FrontMeasure, string>>(() => ({
     kick_iae_ms: t("whippyflightFrontKick"),
     rough_v: t("whippyflightFrontRough"),
     delay_margin_ms: t("whippyflightFrontMargin"),
-    trim_deg: t("whippyflightFrontTrim"),
+    trim_deg: t(yaw.value ? "whippyflightFrontTrimYaw" : "whippyflightFrontTrim"),
 }));
 const UNITS: Record<FrontMeasure, string> = { kick_iae_ms: "ms", rough_v: "mV", delay_margin_ms: "ms", trim_deg: "°" };
 
 /** Points the sim flies cleanly; the rest aren't drawn. */
 const flyable = computed(() => props.report.points.flatMap((p, index) => (p.delay_margin_ms >= 0 ? [index] : [])));
 
-/** Runs of flyable points on the same grid level of weight `key` (0: σ_deriv, 1: σ_int), along the other. */
+/** Runs of flyable points on the same grid level of weight `key` (0: σ_rate, 1: σ_int), along the other. */
 function runs(key: 0 | 1): number[][] {
     const groups = new Map<number, number[]>();
     flyable.value.forEach((i) => {
@@ -133,23 +135,26 @@ const charts = computed(() => {
         };
     };
     return [
-        hasRoughness.value
-            ? chart(
-                  t("whippyflightFrontResponse"),
-                  "kick_iae_ms",
-                  "rough_v",
-                  t("whippyflightFrontBetterLowerLeft"),
-                  runs(1),
-              )
-            : chart(
-                  t("whippyflightFrontResponse"),
-                  "kick_iae_ms",
-                  "delay_margin_ms",
-                  t("whippyflightFrontBetterUpperLeft"),
-                  runs(1),
-              ),
+        ...(hasRoughness.value
+            ? [
+                  chart(
+                      t("whippyflightFrontResponse"),
+                      "kick_iae_ms",
+                      "rough_v",
+                      t("whippyflightFrontBetterLowerLeft"),
+                      runs(1),
+                  ),
+              ]
+            : []),
         chart(
-            t("whippyflightFrontHold"),
+            t("whippyflightFrontRecovery"),
+            "kick_iae_ms",
+            "delay_margin_ms",
+            t("whippyflightFrontBetterUpperLeft"),
+            runs(1),
+        ),
+        chart(
+            t(yaw.value ? "whippyflightFrontHoldYaw" : "whippyflightFrontHold"),
             "trim_deg",
             "delay_margin_ms",
             t("whippyflightFrontBetterUpperLeft"),

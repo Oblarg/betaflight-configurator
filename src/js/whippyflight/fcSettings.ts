@@ -32,8 +32,11 @@ export { ArmingCheck };
 export const CONTROLLER_SETTINGS = {
     enabled: { name: "whippyflight_enabled", reboot: true },
     motorLpfHz: { name: "whippyflight_rpm_lpf_hz", reboot: false },
-    /** In hundredths of λ ({@link STICK_TRACKING_SCALE}). */
-    stickTracking: { name: "whippyflight_stick_tracking", reboot: false },
+    vbatLpfHz: { name: "whippyflight_vbat_lpf_hz", reboot: false },
+    /** Percent of the stick target's jerk limit held back when it eases onto its goal. */
+    brakeMargin: { name: "whippyflight_brake_margin", reboot: false },
+    /** Longest ramp, ms, over lost RX packets to the next one. */
+    dropoutRampMs: { name: "whippyflight_dropout_ramp_ms", reboot: false },
     /** Mechanical rev/s: WhippyFlight's idle and the lowest speed it schedules gains at. */
     idleRps: { name: "whippyflight_idle_rps", reboot: false },
     motorPoles: { name: "motor_poles", reboot: true },
@@ -47,9 +50,6 @@ export const CONTROLLER_SETTINGS = {
 export const WHIPPYFLIGHT_DEBUG_MODE = "WHIPPYFLIGHT";
 
 export type ControllerSettingKey = keyof typeof CONTROLLER_SETTINGS;
-
-/** `whippyflight_stick_tracking` per unit of λ: the firmware stores it in hundredths. */
-export const STICK_TRACKING_SCALE = 100;
 
 /** Settings an arming check's fix writes; read too, since a build may not have them. */
 export const FIX_SETTINGS = ["dshot_bidir", "failsafe_procedure", "pid_process_denom"] as const;

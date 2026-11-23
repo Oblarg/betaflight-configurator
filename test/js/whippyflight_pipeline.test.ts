@@ -3,7 +3,7 @@ import { createPinia, setActivePinia } from "pinia";
 import { nextTick } from "vue";
 import type { Diagnostics } from "../../src/js/whippyflight/diagnostics";
 import type { Airframe, FlightIndex, Job, Workspace } from "../../src/js/whippyflight/pipeline";
-import { DEFAULT_WEIGHTS, type Weights } from "../../src/js/whippyflight/weights";
+import { DEFAULT_WEIGHTS, type RecordedWeights, type WeightGroup } from "../../src/js/whippyflight/weights";
 import type { FrontPoint, FrontReport } from "../../src/js/whippyflight/front";
 
 /** An in-memory working directory; jobs behave like the scripts they stand for. */
@@ -17,9 +17,9 @@ const { disk } = vi.hoisted(() => ({
         /** Fits whose sensor noise has been extracted. */
         noise: new Set<string>(),
         gainsFit: null as string | null,
-        gainsWeights: null as Weights | null,
+        gainsWeights: null as RecordedWeights | null,
         flicks: null as string | null,
-        /** Each fit's scored Pareto front. */
+        /** Each fit's scored Pareto fronts, by `<fit>/<group>`. */
         fronts: new Map<string, FrontReport>(),
         clock: 1,
         jobs: [] as Job[],
@@ -41,6 +41,8 @@ vi.mock("../../src/composables/useDataflashErase", () => ({
 vi.mock("../../src/composables/useMspCliSession", () => ({ send: vi.fn(), isMspCliSupported: () => false }));
 vi.mock("../../src/js/whippyflight/pipeline", async (importOriginal) => {
     const actual = await importOriginal<typeof import("../../src/js/whippyflight/pipeline")>();
+    const { FRONT_VERSION } = await import("../../src/js/whippyflight/front");
+    const { GROUP_KEYS } = await import("../../src/js/whippyflight/weights");
     const diagnostics = (flights: string[]): Diagnostics =>
         ({
             heldout_method: "x",
@@ -68,7 +70,8 @@ vi.mock("../../src/js/whippyflight/pipeline", async (importOriginal) => {
                 noiseRms: disk.noise.has(id) ? { gyro: 0.5, motor: 40, motor_speed_exponent: null } : null,
                 turbulence: null,
                 latency: null,
-                hasFront: disk.fronts.has(id),
+                hasFront: disk.fronts.has(`${id}/pitchRoll`),
+                hasYawFront: disk.fronts.has(`${id}/yaw`),
                 plots: [],
                 modified: fit.modified,
             })),
@@ -116,55 +119,48 @@ vi.mock("../../src/js/whippyflight/pipeline", async (importOriginal) => {
             return { fit: disk.gainsFit, flicks: [] };
         }),
         readFlicks: vi.fn(async () => ({ fit: disk.flicks, flicks: [] })),
-        scoreFront: vi.fn(async (_dir: string, fit: string): Promise<FrontReport> => {
-            const job = [...disk.jobs].reverse().find((j: Job) => j.kind === "front" && j.fit === fit) as Job & {
+        scoreFront: vi.fn(async (_dir: string, fit: string, group: WeightGroup): Promise<FrontReport> => {
+            const job = [...disk.jobs]
+                .reverse()
+                .find((j: Job) => j.kind === "front" && j.fit === fit && j.group === group) as Job & {
                 kind: "front";
             };
-            const point = (sigma_deriv: number, sigma_int: number, grid: [number, number]): FrontPoint => ({
-                sigma_deriv,
+            const keys = GROUP_KEYS[group === "yaw" ? "pitchRoll" : "yaw"];
+            const point = (sigma_rate: number, sigma_int: number, grid: [number, number]): FrontPoint => ({
+                sigma_rate,
                 sigma_int,
                 grid,
-                kick_iae_ms: 4 * sigma_deriv,
-                rough_v: 0.05 / sigma_deriv,
+                kick_iae_ms: 100 * sigma_rate,
+                rough_v: 0.002 / sigma_rate,
                 delay_margin_ms: 3,
                 trim_deg: 100 * sigma_int,
             });
-            const derivedRate = job.derivedSigmaRate ?? 2;
-            const rate = job.sigmaRate ?? derivedRate;
-            const derived = job.derivedTauDeriv ?? 0.0075 * rate;
-            const report = {
-                version: 2,
+            const report: FrontReport = {
+                version: FRONT_VERSION,
                 fit,
+                group,
+                held: {
+                    sigma_rate: job.weights[keys.rate],
+                    sigma_int: job.weights[keys.int],
+                },
                 dt: job.dt ?? 1 / 4000,
-                sigma_rate: rate,
-                derived_sigma_rate: derivedRate,
-                tau_deriv: job.tauDeriv ?? derived,
-                tau_int: job.tauInt,
-                derived_tau_deriv: derived,
+                tau_deriv: 0.006,
+                tau_int: job.weights.tauInt,
                 resolution: job.grid.resolution,
                 idle_rps: job.grid.idleRps,
+                structured: true,
+                gyro_noise: job.weights.gyroNoise,
                 gyro_filters: true,
                 max_margin_ms: 16,
                 bf_rough_v: null,
-                points: [point(15, 0.06, [0, 0]), point(10, 0.02, [1, 1])],
+                points: [point(0.6, 0.06, [0, 0]), point(0.4, 0.02, [1, 1])],
             };
-            disk.fronts.set(fit, report);
+            disk.fronts.set(`${fit}/${group}`, report);
             return structuredClone(report);
         }),
-        readFront: vi.fn(async (_dir: string, fit: string) => structuredClone(disk.fronts.get(fit)!)),
-        applyFrontPoint: vi.fn(async (_dir: string, fit: string, index: number) => {
-            const front = disk.fronts.get(fit)!;
-            const p = front.points[index];
-            disk.gainsFit = fit;
-            disk.gainsWeights = {
-                sigmaRate: front.sigma_rate,
-                sigmaDeriv: p.sigma_deriv,
-                sigmaInt: p.sigma_int,
-                tauDeriv: front.tau_deriv,
-                tauInt: front.tau_int,
-            };
-            disk.flicks = null;
-        }),
+        readFront: vi.fn(async (_dir: string, fit: string, group: WeightGroup) =>
+            structuredClone(disk.fronts.get(`${fit}/${group}`)!),
+        ),
         deleteFit: vi.fn(async (_dir: string, id: string) => void disk.fits.delete(id)),
         reveal: vi.fn(async () => undefined),
         pickFiles: vi.fn(async (): Promise<string[]> => []),
@@ -204,6 +200,24 @@ describe("WhippyFlight stored settings", () => {
         await nextTick();
         setActivePinia(createPinia());
         expect(useWhippyFlightStore().settings.weights.sigmaInt).toBeCloseTo(0.036, 12);
+        localStorage.removeItem("whippyflight");
+    });
+
+    it("gives weights saved without yaw's pitch and roll's, weighing gyro noise at the default horizon, and drops a saved τ_deriv", () => {
+        const weights = { sigmaRate: 0.3, sigmaInt: 0.002, tauInt: 5 };
+        localStorage.setItem(
+            "whippyflight",
+            JSON.stringify({
+                whippyflight: { rateUnit: "rot", integralUnit: "rot", weights: { ...weights, tauDeriv: 0.01 } },
+            }),
+        );
+        expect(useWhippyFlightStore().settings.weights).toEqual({
+            ...weights,
+            yawSigmaRate: 0.3,
+            yawSigmaInt: 0.002,
+            ffHorizon: 0.005,
+            gyroNoise: true,
+        });
         localStorage.removeItem("whippyflight");
     });
 });
@@ -314,11 +328,11 @@ describe("WhippyFlight pipeline flight selection", () => {
         await pipeline.selectFit("b_1");
         expect(pipeline.gainsLoop.value).toEqual({ dt: 1 / 4000, from: "log" });
         await pipeline.runGains();
-        // The fit's sensor noise is extracted before its flicks are flown, for motor roughness.
-        // The grid starts at the idle speed the log recorded.
+        // The fit's sensor noise is extracted first, for the gains to weigh. The grid starts at
+        // the idle speed the log recorded.
         expect(disk.jobs.slice(-2)).toEqual([
-            { kind: "gen", dt: null, fit: "b_1", weights: DEFAULT_WEIGHTS, grid: { resolution: 3, idleRps: 120 } },
             { kind: "noise", fit: "b_1", flight: "b.bbl#1" },
+            { kind: "gen", dt: null, fit: "b_1", weights: DEFAULT_WEIGHTS, grid: { resolution: 3, idleRps: 120 } },
         ]);
         expect(disk.gainsFit).toBe("b_1");
         expect(store.gains).not.toBeNull();
@@ -360,7 +374,7 @@ describe("WhippyFlight pipeline flight selection", () => {
         vi.spyOn(store, "refreshStatus").mockResolvedValue(store.status);
         // The weights and grid in the settings are what the gains are computed with, from the
         // idle speed entered in the controller settings.
-        store.settings.weights = { ...DEFAULT_WEIGHTS, sigmaDeriv: 10 };
+        store.settings.weights = { ...DEFAULT_WEIGHTS, sigmaRate: 0.2 };
         store.settings.resolution = 4;
         store.idleRps = 130;
         await pipeline.runGains();
@@ -369,10 +383,10 @@ describe("WhippyFlight pipeline flight selection", () => {
             kind: "gen",
             dt: 0.000125,
             fit: "b_1",
-            weights: { ...DEFAULT_WEIGHTS, sigmaDeriv: 10 },
+            weights: { ...DEFAULT_WEIGHTS, sigmaRate: 0.2 },
             grid: { resolution: 4, idleRps: 130 },
         });
-        expect(store.workspace?.gainsWeights).toEqual({ ...DEFAULT_WEIGHTS, sigmaDeriv: 10 });
+        expect(store.workspace?.gainsWeights).toEqual({ ...DEFAULT_WEIGHTS, sigmaRate: 0.2 });
         store.settings.weights = { ...DEFAULT_WEIGHTS };
         store.settings.resolution = 3;
         expect(vi.mocked(pipelineIo.flyFlicks).mock.calls.at(-1)?.[1]).toMatchObject({ from: "fc" });
@@ -396,84 +410,62 @@ describe("WhippyFlight pipeline flight selection", () => {
         expect(store.front).toBeNull();
 
         store.settings.weights = { ...DEFAULT_WEIGHTS, tauInt: 3 };
-        await pipeline.exploreFront();
+        const explore = () => pipeline.exploreFront("pitchRoll");
+        await explore();
         expect(store.error).toBe("");
-        // The fit's noise first, for roughness; then the front at the advanced τ_int, deriving the rest.
+        // The fit's noise first; then the front at the weights' τ_int.
         expect(disk.jobs.slice(-2)).toEqual([
             { kind: "noise", fit: "b_1", flight: "b.bbl#1" },
             {
                 kind: "front",
                 dt: null,
                 fit: "b_1",
-                sigmaRate: null,
-                derivedSigmaRate: null,
-                tauInt: 3,
-                tauDeriv: null,
-                derivedTauDeriv: null,
+                group: "pitchRoll",
+                weights: { ...DEFAULT_WEIGHTS, tauInt: 3 },
                 grid: { resolution: 3, idleRps: 0 },
             },
         ]);
         expect(store.front?.fit).toBe("b_1");
         expect(store.workspace?.fits.find((f) => f.id === "b_1")?.hasFront).toBe(true);
-        // Exploring computes no gains, and seeds the derived σ_rate and τ_deriv.
+        // Exploring computes no gains, and leaves the weights.
         expect(disk.gainsFit).toBeNull();
-        expect(store.settings.weights).toEqual({ ...DEFAULT_WEIGHTS, sigmaRate: 2, tauInt: 3, tauDeriv: 0.015 });
+        expect(store.settings.weights).toEqual({ ...DEFAULT_WEIGHTS, tauInt: 3 });
 
-        // At the same settings, fronts take them from the weights and keep the derived ones.
-        store.settings.weights = { ...store.settings.weights, tauDeriv: 0.01 };
-        await pipeline.exploreFront();
-        expect(disk.jobs.at(-1)).toMatchObject({
-            kind: "front",
-            sigmaRate: 2,
-            derivedSigmaRate: 2,
-            tauDeriv: 0.01,
-            derivedTauDeriv: 0.015,
+        // Picking a point solves its gains over the grid, at the front's loop period and grid.
+        await pipeline.pickFrontPoint("pitchRoll", 1);
+        const picked = { ...DEFAULT_WEIGHTS, sigmaRate: 0.4, sigmaInt: 0.02, tauInt: 3 };
+        expect(disk.jobs.at(-1)).toEqual({
+            kind: "gen",
+            dt: 1 / 4000,
+            fit: "b_1",
+            weights: picked,
+            grid: { resolution: 3, idleRps: 0 },
         });
-        expect(store.front?.tau_deriv).toBe(0.01);
-        expect(store.front?.derived_tau_deriv).toBe(0.015);
-        expect(store.settings.weights.tauDeriv).toBe(0.01);
-
-        // A σ_rate set by hand is kept, with the derived one; τ_deriv is derived again at it,
-        // and one set by hand is kept...
-        store.settings.weights = { ...store.settings.weights, sigmaRate: 4 };
-        await pipeline.exploreFront();
-        expect(disk.jobs.at(-1)).toMatchObject({
-            kind: "front",
-            sigmaRate: 4,
-            derivedSigmaRate: 2,
-            tauDeriv: 0.01,
-            derivedTauDeriv: null,
-        });
-        expect(store.front?.derived_sigma_rate).toBe(2);
-        expect(store.front?.derived_tau_deriv).toBe(0.03);
-        expect(store.settings.weights).toMatchObject({ sigmaRate: 4, tauDeriv: 0.01 });
-        // A new τ_int derives σ_rate again too.
-        store.settings.weights = { ...store.settings.weights, tauInt: 4 };
-        await pipeline.exploreFront();
-        expect(disk.jobs.at(-1)).toMatchObject({ kind: "front", sigmaRate: 4, derivedSigmaRate: null });
-        store.settings.weights = { ...store.settings.weights, tauInt: 3 };
-        await pipeline.exploreFront();
-        // ...and the derived one follows.
-        store.settings.weights = { ...store.settings.weights, sigmaRate: 2, tauDeriv: 0.03 };
-        await pipeline.exploreFront();
-        expect(disk.jobs.at(-1)).toMatchObject({ kind: "front", tauDeriv: null, derivedTauDeriv: null });
-        expect(store.settings.weights.tauDeriv).toBe(0.015);
-        await pipeline.exploreFront();
-        expect(disk.jobs.at(-1)).toMatchObject({ kind: "front", tauDeriv: 0.015, derivedTauDeriv: 0.015 });
-
-        await pipeline.pickFrontPoint(1);
-        expect(pipelineIo.applyFrontPoint).toHaveBeenLastCalledWith("/w", "b_1", 1);
-        const picked = { sigmaRate: 2, sigmaDeriv: 10, sigmaInt: 0.02, tauDeriv: 0.015, tauInt: 3 };
         expect(store.settings.weights).toEqual(picked);
         expect(store.workspace?.gainsWeights).toEqual(picked);
         expect(store.gains).not.toBeNull();
         expect(store.flicks?.fit).toBe("b_1");
         expect(pipeline.currentStep.value).toBe("upload");
 
-        // A fit's front is read back with the fit.
+        // The yaw front holds pitch and roll at the weights.
+        await pipeline.exploreFront("yaw");
+        expect(disk.jobs.at(-1)).toMatchObject({ kind: "front", group: "yaw", weights: picked });
+        expect(store.yawFront?.held?.sigma_rate).toBe(0.4);
+        expect(store.front?.group).toBe("pitchRoll");
+        expect(store.workspace?.fits.find((f) => f.id === "b_1")?.hasYawFront).toBe(true);
+        expect(store.settings.weights).toEqual(picked);
+        // A yaw point changes only yaw's weights.
+        await pipeline.pickFrontPoint("yaw", 1);
+        const yawPicked = { ...picked, yawSigmaRate: 0.4, yawSigmaInt: 0.02 };
+        expect(disk.jobs.at(-1)).toMatchObject({ kind: "gen", weights: yawPicked });
+        expect(store.settings.weights).toEqual(yawPicked);
+
+        // A fit's fronts are read back with the fit.
         store.front = null;
+        store.yawFront = null;
         await pipeline.refreshWorkspace();
         expect((store.front as FrontReport | null)?.fit).toBe("b_1");
+        expect((store.yawFront as FrontReport | null)?.group).toBe("yaw");
         store.settings.weights = { ...DEFAULT_WEIGHTS };
     });
 

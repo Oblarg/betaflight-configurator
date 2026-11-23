@@ -1,10 +1,12 @@
 //! WhippyFlight tuning pipeline for the WhippyFlight tab.
 //!
-//! The regression, noise and log tools (`whippyflight_betaflight.*`) and the
-//! gain computation (`whippyflight.gen_wfg`) are modules of the whippyflight
-//! packages installed in the user-chosen interpreter. The webview never supplies a command line: it names a job and
-//! its typed parameters, and the arguments are built here. Every file the
-//! pipeline reads or writes sits at a fixed path inside one working directory:
+//! The regression, noise, log and plot tools (`whippyflight_betaflight.*`,
+//! `whippyflight.plot_*`) are modules of the whippyflight packages installed in
+//! the user-chosen interpreter. The gains and the front of their LQR weights
+//! are computed in process (whippyflight-design). The webview never supplies a
+//! command line: it names a job and its typed parameters, and the arguments are
+//! built here. Every file the pipeline reads or writes sits at a fixed path
+//! inside one working directory:
 //!
 //! ```text
 //! <workdir>/logs/*.bbl          flight logs pulled from the FC
@@ -12,8 +14,9 @@
 //! <workdir>/cli_dump.txt        `dump`, for fit_model's motor-layout check
 //! <workdir>/fits/<fit>/         one fit per selection of flights:
 //!     coefficients.json, diagnostics.json, plots/*.png, noise.bin, and
-//!     front/: gains over a grid of LQR weights (front.json, <n>.wfg) and
-//!     their scores (scores.json, `whippyflight_front`)
+//!     front/ and yaw_front/: gains over a grid of pitch/roll's and of yaw's
+//!     LQR weights (front.json, <n>.wfg) and their scores (scores.json,
+//!     `whippyflight_front`)
 //! <workdir>/gains/gains.wfg     gains, and gains/fit.txt the fit they came from
 //! <workdir>/gains/flicks.json   the gains flown through stick flicks on that
 //!     fit's plant (`whippyflight_flicks`), and gains/plots/*.png of them;
@@ -21,12 +24,14 @@
 //!     gains/plots/occupancy/ that fit's flights' time there
 //! ```
 //!
-//! Script output is streamed line by line on the `whippyflight-output` event.
-//! The flicks are flown here, in process, by the controller crate itself.
+//! Script and gain-computation output is streamed line by line on the
+//! `whippyflight-output` event. The flicks are flown here, in process, by the
+//! controller crate itself.
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::UNIX_EPOCH;
@@ -43,11 +48,14 @@ type Degrees = qty!(deg);
 /// Traces are sent as f32.
 type RateF32 = qty!(rot / s, f32);
 type VoltageF32 = qty!(V, f32);
+type Percent = qty!(0.01);
+type Fraction = qty!(1);
 
 /// Quantities in JSON as plain numbers (`#[serde(with = "plain")]`), each in
 /// its field type's own unit, so the webview and the Python tools read and
 /// write bare numbers.
 mod plain {
+    use bytemuck::TransparentWrapper;
     use serde::de::{DeserializeOwned, Error};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use whippyunits::Quantity;
@@ -61,10 +69,10 @@ mod plain {
     impl<U: Clone, T: Copy + Serialize + DeserializeOwned, B: Clone> Plain for Quantity<U, T, B> {
         type Raw = T;
         fn to_raw(&self) -> T {
-            self.unsafe_value
+            Self::peel(*self)
         }
         fn from_raw(raw: T) -> Result<Self, String> {
-            Ok(*Self::from_ref(&raw))
+            Ok(Self::wrap(raw))
         }
     }
 
@@ -112,9 +120,8 @@ mod plain {
 }
 
 /// The whippyflight packages' tools, run as modules of the toolchain's Python: the
-/// gain tools are firmware-neutral, the fit, noise and log tools Betaflight's.
+/// plot tools are firmware-neutral, the fit, noise and log tools Betaflight's.
 const FIT_MODULE: &str = "whippyflight_betaflight.fit_model";
-const GEN_MODULE: &str = "whippyflight.gen_wfg";
 const LOGS_DIR: &str = "logs";
 const FLIGHT_INDEX: &str = "flights.json";
 const CLI_DUMP: &str = "cli_dump.txt";
@@ -136,12 +143,13 @@ const OCCUPANCY_PLOT_MODULE: &str = "whippyflight_betaflight.plot_occupancy";
 const FIT_PLOT_MODULE: &str = "whippyflight_betaflight.fit_diagnostics";
 const NOISE_MODULE: &str = "whippyflight_betaflight.extract_noise";
 /// A fit's sensor noise (extract_noise), and its window and BF's roughness there.
-const NOISE: &str = "noise.bin";
-const NOISE_INFO: &str = "noise.json";
-const FRONT_MODULE: &str = "whippyflight.front_wfg";
-/// A fit's Pareto front: the blobs front_wfg.py computed, their index, and their scores.
+const NOISE: &str = whippyflight_sim::noise::NOISE_FILE;
+const NOISE_INFO: &str = whippyflight_sim::noise::NOISE_INFO;
+/// A fit's Pareto fronts, pitch/roll's and yaw's: the blobs over a grid of the
+/// group's weights, their index, and their scores.
 const FRONT_DIR: &str = "front";
-const FRONT_INDEX: &str = "front.json";
+const YAW_FRONT_DIR: &str = "yaw_front";
+const FRONT_INDEX: &str = whippyflight_design::front::INDEX;
 const FRONT_SCORES: &str = "scores.json";
 /// Flick traces are kept at this spacing (or the loop period, if longer).
 const FLICK_TRACE_DT: Time = quantity!(5e-4, s);
@@ -156,6 +164,14 @@ const REQUIRED_MODULES: &[&str] = &[
 #[derive(Default)]
 pub struct WhippyFlightState {
     child: Arc<Mutex<Option<Child>>>,
+    design: Arc<DesignSlot>,
+}
+
+/// The in-process gain computation: whether one runs, and whether it was asked to stop.
+#[derive(Default)]
+struct DesignSlot {
+    running: AtomicBool,
+    cancel: AtomicBool,
 }
 
 #[derive(Deserialize)]
@@ -164,36 +180,71 @@ pub struct Toolchain {
     python: String,
 }
 
-/// gen_wfg.py's LQR cost weights (Bryson: the excursion each state may make)
-/// and the time constants of the integral and derivative states they weigh.
+/// The LQR cost weights (Bryson: the excursion each state may make), pitch and
+/// roll's and yaw's, and the time constants of the controller's integral and
+/// derivative states.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Weights {
-    /// Rate excursion.
+    /// Pitch and roll's rate excursion.
     #[serde(with = "plain")]
     sigma_rate: Rate,
-    /// Derivative-state excursion.
-    #[serde(with = "plain")]
-    sigma_deriv: AngAccel,
-    /// Integral-state excursion: the attitude error the integral holds.
+    /// Pitch and roll's integral-state excursion: the attitude error the integral holds.
     #[serde(with = "plain")]
     sigma_int: Angle,
-    /// The derivative's low-pass time constant.
-    #[serde(with = "plain")]
-    tau_deriv: Time,
+    /// Yaw's; pitch and roll's where absent.
+    #[serde(default, with = "plain")]
+    yaw_sigma_rate: Option<Rate>,
+    #[serde(default, with = "plain")]
+    yaw_sigma_int: Option<Angle>,
     /// The integral's leak time constant.
     #[serde(with = "plain")]
     tau_int: Time,
+    /// What the feedforward inverts the attitude response over.
+    #[serde(default = "default_ff_horizon", with = "plain")]
+    ff_horizon: Time,
+    /// Whether the LQR weighs the fit's gyro noise.
+    #[serde(default = "weighs_gyro_noise")]
+    gyro_noise: bool,
 }
 
-/// The motor-speed grid gen_wfg.py schedules the gains over.
+fn weighs_gyro_noise() -> bool {
+    true
+}
+
+fn default_ff_horizon() -> Time {
+    whippyflight_design::blob::DEFAULT_FF_HORIZON
+}
+
+impl Weights {
+    /// As the design crate takes them, each checked positive.
+    fn design(&self) -> Result<whippyflight_design::lqr::Weights, String> {
+        use whippyflight_design::lqr::Excursions;
+        let positive = |name: &str, x: f64| {
+            if x.is_finite() && x > 0.0 { Ok(()) } else { Err(format!("{name} must be positive, not {x}")) }
+        };
+        let pitch_roll = Excursions { rate: self.sigma_rate, int: self.sigma_int };
+        let yaw = Excursions {
+            rate: self.yaw_sigma_rate.unwrap_or(self.sigma_rate),
+            int: self.yaw_sigma_int.unwrap_or(self.sigma_int),
+        };
+        for (group, e) in [("", &pitch_roll), ("yaw ", &yaw)] {
+            positive(&format!("{group}σ_rate"), value!(e.rate, rot / s))?;
+            positive(&format!("{group}σ_int"), value!(e.int, rot))?;
+        }
+        positive("τ_int", value!(self.tau_int, s))?;
+        Ok(whippyflight_design::lqr::Weights { pitch_roll, yaw, tau_int: self.tau_int })
+    }
+}
+
+/// The motor-speed grid the gains are scheduled over.
 #[derive(Deserialize, Clone, Copy, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Grid {
     /// Speeds per motor, N: the blob holds N⁴ points.
     resolution: u8,
     /// The FC's `whippyflight_idle_rps`; the grid starts there when it is above
-    /// gen_wfg's minimum. 0 for none.
+    /// the design's minimum. 0 for none.
     #[serde(with = "plain")]
     idle_rps: Rate,
 }
@@ -231,28 +282,18 @@ pub enum Job {
     /// Plot `fits/<fit>/diagnostics.json` into `fits/<fit>/plots`.
     #[serde(rename_all = "camelCase")]
     FitPlots { fit: String },
-    /// Derive σ_rate and τ_deriv (unless given) and compute gains over a grid of
-    /// σ_deriv and σ_int into `fits/<fit>/front`, at τ_int and σ_rate and τ_deriv
-    /// (the derived ones where not given).
+    /// Compute gains over a grid of `group`'s σ_rate and σ_int into
+    /// `fits/<fit>/front` (pitch/roll) or `fits/<fit>/yaw_front`, the other
+    /// group held at `weights`, at their τ_int.
     #[serde(rename_all = "camelCase")]
     Front {
         /// As [`Job::Gen`]'s.
         #[serde(default, with = "plain")]
         dt: Option<Time>,
         fit: String,
-        #[serde(default, with = "plain")]
-        sigma_rate: Option<Rate>,
-        /// With `sigma_rate`: σ_rate derived earlier at these same settings, to keep
-        /// instead of deriving it again.
-        #[serde(default, with = "plain")]
-        derived_sigma_rate: Option<Rate>,
-        #[serde(with = "plain")]
-        tau_int: Time,
-        #[serde(default, with = "plain")]
-        tau_deriv: Option<Time>,
-        /// As `derived_sigma_rate`, for `tau_deriv`.
-        #[serde(default, with = "plain")]
-        derived_tau_deriv: Option<Time>,
+        #[serde(default)]
+        group: FrontGroup,
+        weights: Weights,
         grid: Grid,
     },
     /// Plot `gains/flicks.json` into `gains/plots`.
@@ -265,6 +306,39 @@ pub enum Job {
     /// how far the gains there stray from hover's, into `gains/plots/occupancy`.
     #[serde(rename_all = "camelCase")]
     OccupancyPlots,
+}
+
+/// The axes a front's weights act on.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum FrontGroup {
+    #[default]
+    #[serde(alias = "pitch_roll")]
+    PitchRoll,
+    Yaw,
+}
+
+impl FrontGroup {
+    fn dir(self) -> &'static str {
+        match self {
+            FrontGroup::PitchRoll => FRONT_DIR,
+            FrontGroup::Yaw => YAW_FRONT_DIR,
+        }
+    }
+
+    fn design(self) -> whippyflight_design::lqr::Group {
+        match self {
+            FrontGroup::PitchRoll => whippyflight_design::lqr::Group::PitchRoll,
+            FrontGroup::Yaw => whippyflight_design::lqr::Group::Yaw,
+        }
+    }
+
+    fn sim(self) -> whippyflight_sim::margin::Group {
+        match self {
+            FrontGroup::PitchRoll => whippyflight_sim::margin::Group::PitchRoll,
+            FrontGroup::Yaw => whippyflight_sim::margin::Group::Yaw,
+        }
+    }
 }
 
 /// The flights a fit was made from (fit_model's `fit.sources`), as `<log>[#n]` in `logs/`.
@@ -326,8 +400,9 @@ pub struct FitRun {
     turbulence: Option<TurbulenceSpec>,
     /// The latency it measured; None for a fit without it (flown as none).
     latency: Option<Latency>,
-    /// Whether its Pareto front has been scored.
+    /// Whether its pitch/roll and its yaw Pareto fronts have been scored.
     has_front: bool,
+    has_yaw_front: bool,
     plots: Vec<String>,
     /// When its coefficients were written, ms since the epoch; 0 if they weren't.
     modified: u64,
@@ -397,10 +472,10 @@ fn resolve(dir: &Path, file: &str) -> Result<PathBuf, String> {
         [FITS_DIR, fit, name @ (COEFFICIENTS | DIAGNOSTICS)] => {
             Ok(dir.join(FITS_DIR).join(plain_name(fit)?).join(name))
         }
-        [FITS_DIR, fit, FRONT_DIR, FRONT_SCORES] => Ok(dir
+        [FITS_DIR, fit, front @ (FRONT_DIR | YAW_FRONT_DIR), FRONT_SCORES] => Ok(dir
             .join(FITS_DIR)
             .join(plain_name(fit)?)
-            .join(FRONT_DIR)
+            .join(front)
             .join(FRONT_SCORES)),
         [FITS_DIR, fit, PLOTS_DIR, name] => Ok(dir
             .join(FITS_DIR)
@@ -449,44 +524,19 @@ fn module(name: &str) -> Vec<String> {
     vec!["-m".into(), name.into()]
 }
 
-/// The `--dt` argument, if the loop period is given.
-fn dt_args(dt: Option<Time>) -> Result<Vec<String>, String> {
+/// The loop period: `dt`, checked, or the fit's logged one.
+fn loop_period(dt: Option<Time>, fit: &whippyflight_design::fit::Fit) -> Result<Time, String> {
     let Some(dt) = dt else {
-        return Ok(vec![]);
+        return Ok(1.0 / fit.loop_rate);
     };
     if !(quantity!(1e-5, s)..quantity!(1e-2, s)).contains(&dt) {
         return Err(format!("implausible PID loop period: {} s", value!(dt, s)));
     }
-    Ok(vec!["--dt".into(), format!("{:e}", value!(dt, s))])
+    Ok(dt)
 }
 
-/// A weight's argument: `value`, in the unit gen_wfg.py takes it in.
-fn sigma_args(flag: &str, value: f64) -> Result<[String; 2], String> {
-    if value.is_finite() && value > 0.0 {
-        Ok([flag.into(), format!("{value:e}")])
-    } else {
-        Err(format!("{flag} must be positive, not {value}"))
-    }
-}
-
-/// front_wfg.py's arguments for a setting it derives unless given `value`, and
-/// keeps an earlier derivation `derived` of instead of deriving it again.
-fn derivable_args(flag: &str, value: Option<f64>, derived: Option<f64>) -> Result<Vec<String>, String> {
-    let Some(value) = value else {
-        return match derived {
-            None => Ok(vec![]),
-            Some(_) => Err(format!("a derived {flag} needs a given one")),
-        };
-    };
-    let mut args = sigma_args(flag, value)?.to_vec();
-    if let Some(derived) = derived {
-        args.extend(sigma_args(&format!("--derived-{}", &flag[2..]), derived)?);
-    }
-    Ok(args)
-}
-
-/// gen_wfg.py's arguments for `grid`.
-fn grid_args(grid: &Grid) -> Result<Vec<String>, String> {
+/// `grid`, checked.
+fn grid_spec(grid: &Grid) -> Result<whippyflight_design::blob::GridSpec, String> {
     if !(2..=MAX_RESOLUTION).contains(&grid.resolution) {
         return Err(format!(
             "grid resolution must be 2–{MAX_RESOLUTION}, not {}",
@@ -497,12 +547,7 @@ fn grid_args(grid: &Grid) -> Result<Vec<String>, String> {
     if !(idle_rps.is_finite() && idle_rps >= 0.0) {
         return Err(format!("implausible idle speed: {idle_rps} rev/s"));
     }
-    Ok(vec![
-        "--resolution".into(),
-        grid.resolution.to_string(),
-        "--idle-rps".into(),
-        format!("{idle_rps:e}"),
-    ])
+    Ok(whippyflight_design::blob::GridSpec { resolution: grid.resolution.into(), idle: grid.idle_rps })
 }
 
 fn job_args(dir: &Path, job: &Job) -> Result<Vec<String>, String> {
@@ -554,33 +599,7 @@ fn job_args(dir: &Path, job: &Job) -> Result<Vec<String>, String> {
             }
             Ok(args)
         }
-        Job::Gen {
-            dt,
-            fit,
-            weights,
-            grid,
-        } => {
-            let dt = dt_args(*dt)?;
-            let sigmas = [
-                sigma_args("--sigma-rate", value!(weights.sigma_rate, rot / s))?,
-                sigma_args("--sigma-deriv", value!(weights.sigma_deriv, rot / s ^ 2))?,
-                sigma_args("--sigma-int", value!(weights.sigma_int, rot))?,
-                sigma_args("--tau-deriv", value!(weights.tau_deriv, s))?,
-                sigma_args("--tau-int", value!(weights.tau_int, s))?,
-            ];
-            let grid = grid_args(grid)?;
-            let coefficients = dir.join(FITS_DIR).join(plain_name(fit)?).join(COEFFICIENTS);
-            if !coefficients.is_file() {
-                return Err(format!("no fit {fit} to compute gains from"));
-            }
-            std::fs::create_dir_all(dir.join("gains")).map_err(|e| e.to_string())?;
-            let mut args = module(GEN_MODULE);
-            args.extend([text(coefficients), text(dir.join(GAINS))]);
-            args.extend(dt);
-            args.extend(sigmas.into_iter().flatten());
-            args.extend(grid);
-            Ok(args)
-        }
+        Job::Gen { .. } | Job::Front { .. } => Err("gains are computed in process".into()),
         Job::Noise { fit, flight } => {
             let out = dir.join(FITS_DIR).join(plain_name(fit)?);
             if !out.is_dir() {
@@ -611,43 +630,6 @@ fn job_args(dir: &Path, job: &Job) -> Result<Vec<String>, String> {
             let _ = std::fs::remove_dir_all(out.join(PLOTS_DIR));
             let mut args = module(FIT_PLOT_MODULE);
             args.extend([text(out.join(DIAGNOSTICS)), text(out.join(PLOTS_DIR))]);
-            Ok(args)
-        }
-        Job::Front {
-            dt,
-            fit,
-            sigma_rate,
-            derived_sigma_rate,
-            tau_int,
-            tau_deriv,
-            derived_tau_deriv,
-            grid,
-        } => {
-            let dt = dt_args(*dt)?;
-            let sigma_rate = derivable_args(
-                "--sigma-rate",
-                sigma_rate.map(|r| value!(r, rot / s)),
-                derived_sigma_rate.map(|r| value!(r, rot / s)),
-            )?;
-            let tau_int = sigma_args("--tau-int", value!(*tau_int, s))?;
-            let tau_deriv = derivable_args(
-                "--tau-deriv",
-                tau_deriv.map(|t| value!(t, s)),
-                derived_tau_deriv.map(|t| value!(t, s)),
-            )?;
-            let grid = grid_args(grid)?;
-            let out = dir.join(FITS_DIR).join(plain_name(fit)?);
-            if !out.join(COEFFICIENTS).is_file() {
-                return Err(format!("no fit {fit} to compute gains from"));
-            }
-            let _ = std::fs::remove_dir_all(out.join(FRONT_DIR));
-            let mut args = module(FRONT_MODULE);
-            args.extend([text(out.join(COEFFICIENTS)), text(out.join(FRONT_DIR))]);
-            args.extend(sigma_rate);
-            args.extend(tau_int);
-            args.extend(tau_deriv);
-            args.extend(dt);
-            args.extend(grid);
             Ok(args)
         }
         Job::FlickPlots => {
@@ -686,6 +668,88 @@ fn job_args(dir: &Path, job: &Job) -> Result<Vec<String>, String> {
             Ok(args)
         }
     }
+}
+
+/// The fit `fits/<fit>` to compute gains from, and its directory.
+fn design_fit(dir: &Path, fit: &str) -> Result<(whippyflight_design::fit::Fit, PathBuf), String> {
+    let fit_dir = dir.join(FITS_DIR).join(plain_name(fit)?);
+    let coefficients = fit_dir.join(COEFFICIENTS);
+    if !coefficients.is_file() {
+        return Err(format!("no fit {fit} to compute gains from"));
+    }
+    Ok((whippyflight_design::fit::Fit::load(&coefficients)?, fit_dir))
+}
+
+fn in_process(job: &Job) -> bool {
+    matches!(job, Job::Gen { .. } | Job::Front { .. })
+}
+
+/// Run a gain computation job (see [`in_process`]), reporting through `control`.
+fn run_design(dir: &Path, job: &Job, control: &whippyflight_design::par::Control) -> Result<(), String> {
+    use whippyflight_design::{blob, front};
+    match job {
+        Job::Gen { dt, fit, weights, grid } => {
+            let (fit, fit_dir) = design_fit(dir, fit)?;
+            let dt = loop_period(*dt, &fit)?;
+            let mut lp = whippyflight_design::hover::HoverLoop::new(&fit, &fit_dir, dt)?;
+            if !weights.gyro_noise {
+                lp.disturbances = lp.disturbances.without_gyro_noise();
+            }
+            let ff_horizon = weights.ff_horizon;
+            let weights = weights.design()?;
+            lp.flies(&weights)?;
+            let design = blob::Design {
+                dt,
+                weights,
+                ff_horizon,
+                disturbances: lp.disturbances,
+                grid: grid_spec(grid)?,
+                hover_only: false,
+            };
+            let (spec, tau_deriv) = blob::generate(&fit, &design, control)?;
+            for delay in whippyflight_design::plant::derivative_delays(&fit)? {
+                control.say(&format!("Derivative filter stage: {}", delay.describe()));
+            }
+            control.say(&format!("Derivative filter: {:.2} ms, the stages' summed delay", value!(tau_deriv, ms)));
+            std::fs::create_dir_all(dir.join("gains")).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join(GAINS), spec.encode()).map_err(|e| e.to_string())
+        }
+        Job::Front { dt, fit, group, weights, grid } => {
+            let (fit, fit_dir) = design_fit(dir, fit)?;
+            let spec = front::FrontSpec {
+                dt: loop_period(*dt, &fit)?,
+                weights: weights.design()?,
+                ff_horizon: weights.ff_horizon,
+                grid: grid_spec(grid)?,
+                rate_levels: FRONT_LEVELS.0,
+                int_levels: FRONT_LEVELS.1,
+                gyro_noise: weights.gyro_noise,
+            };
+            let out = fit_dir.join(group.dir());
+            let _ = std::fs::remove_dir_all(&out);
+            front::explore(&fit, &fit_dir, group.design(), &spec, &out, control).map(|_| ())
+        }
+        _ => Err("run by the toolchain's Python".into()),
+    }
+}
+
+/// A front's σ_rate and σ_int levels.
+const FRONT_LEVELS: (usize, usize) = (6, 7);
+
+/// Run `job` in process in `slot`, streaming its progress; returns 0, or
+/// "cancelled" when `whippyflight_cancel` stopped it.
+fn run_in_process(app: &AppHandle, slot: &DesignSlot, dir: &Path, job: &Job) -> Result<i32, String> {
+    slot.cancel.store(false, Ordering::SeqCst);
+    let say = |line: &str| {
+        let _ = app.emit("whippyflight-output", OutputLine { line: line.to_owned(), stderr: false });
+    };
+    let control = whippyflight_design::par::Control { cancel: &slot.cancel, progress: &say };
+    let result = run_design(dir, job, &control);
+    slot.running.store(false, Ordering::SeqCst);
+    if slot.cancel.load(Ordering::SeqCst) {
+        return Err("cancelled".to_string());
+    }
+    result.map(|()| 0)
 }
 
 fn forward<R: Read + Send + 'static>(
@@ -795,6 +859,24 @@ pub async fn whippyflight_run(
     job: Job,
 ) -> Result<i32, String> {
     let dir = self::workdir(&workdir)?;
+    let busy = || Err("a WhippyFlight job is already running".to_string());
+    if in_process(&job) {
+        if state.child.lock().unwrap().is_some() || state.design.running.swap(true, Ordering::SeqCst) {
+            return busy();
+        }
+        before_job(&dir, &job);
+        let slot = state.design.clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            let code = run_in_process(&app, &slot, &dir, &job)?;
+            after_job(&dir, &job)?;
+            Ok(code)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    if state.design.running.load(Ordering::SeqCst) {
+        return busy();
+    }
     let args = job_args(&dir, &job)?;
     before_job(&dir, &job);
     let slot = state.child.clone();
@@ -1021,9 +1103,12 @@ fn pip_args(packages: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// Kill the running job, if any; its `whippyflight_run` rejects with "cancelled".
+/// Stop the running job, if any; its `whippyflight_run` rejects with "cancelled".
 #[tauri::command]
 pub fn whippyflight_cancel(state: State<'_, WhippyFlightState>) {
+    if state.design.running.load(Ordering::SeqCst) {
+        state.design.cancel.store(true, Ordering::SeqCst);
+    }
     if let Some(mut child) = state.child.lock().unwrap().take() {
         let _ = child.kill();
         let _ = child.wait();
@@ -1052,6 +1137,7 @@ pub fn whippyflight_workspace(workdir: String) -> Result<Workspace, String> {
                 turbulence: fit_turbulence(&path),
                 latency: fit_latency(&path),
                 has_front: path.join(FRONT_DIR).join(FRONT_SCORES).is_file(),
+                has_yaw_front: path.join(YAW_FRONT_DIR).join(FRONT_SCORES).is_file(),
                 plots: list_names(&path.join(PLOTS_DIR), ".png")
                     .into_iter()
                     .map(|(n, _)| n)
@@ -1326,14 +1412,14 @@ pub struct FlickReport {
     /// Where the amplitudes came from: "fc", "log" (the fit's blackbox header),
     /// "manual" (set in the tab) or "default" (Betaflight's).
     rates_from: String,
-    /// The stick estimator's tracking index flown (`whippyflight_stick_tracking`).
-    stick_tracking: f32,
+    /// The stick target's brake margin flown (`whippyflight_brake_margin`), percent.
+    brake_margin_pct: f32,
     /// Where it came from: "fc" (the settings panel) or "log" (the fit's blackbox header).
-    stick_tracking_from: String,
+    brake_margin_from: String,
     /// The motor-speed low-pass flown (`whippyflight_rpm_lpf_hz`); 0 for off.
     #[serde(with = "plain")]
     motor_lpf_hz: Freq,
-    /// Where it came from, as `stick_tracking_from`.
+    /// Where it came from, as `brake_margin_from`.
     motor_lpf_from: String,
     /// BF's own motor roughness over the window of the log the noise came from:
     /// everything above 50 Hz in its motor outputs at hover, not only what noise caused.
@@ -1397,7 +1483,8 @@ pub struct FlickConditions {
     /// Fly the plotted flights with the noise; otherwise it only sets the roughness.
     noisy_flights: bool,
     /// CG offset [right, forward], % of the arm.
-    cg_shift_pct: [f64; 2],
+    #[serde(with = "plain")]
+    cg_shift_pct: [Percent; 2],
     turbulence: bool,
     /// Turbulence: RMS angular acceleration per axis [roll, pitch, yaw], and its
     /// bandwidth; None for the fit's (or, without it, none and 10 Hz).
@@ -1422,7 +1509,7 @@ impl Default for FlickConditions {
             gyro_noise_rms: None,
             motor_speed_noise_rms: None,
             noisy_flights: false,
-            cg_shift_pct: [0.0; 2],
+            cg_shift_pct: [quantity!(0.0, 0.01); 2],
             turbulence: false,
             turbulence_rms: None,
             turbulence_hz: None,
@@ -1439,7 +1526,7 @@ impl FlickConditions {
         if ![gyro, motor].iter().flatten().all(|x| x.is_finite() && *x >= 0.0) {
             return Err(format!("bad noise RMS {gyro:?}, {motor:?} rot/s"));
         }
-        if !self.cg_shift_pct.iter().all(|x| x.is_finite() && x.abs() <= 50.0) {
+        if !self.cg_shift_pct.iter().all(|&x| quantity!(-50.0, 0.01) <= x && x <= quantity!(50.0, 0.01)) {
             return Err(format!("CG offsets must be within ±50%, not {:?}", self.cg_shift_pct));
         }
         let rms = self.turbulence_rms.map(|r| r.map(|a| value!(a, rot / s ^ 2)));
@@ -1594,22 +1681,8 @@ fn noise_current(fit_dir: &Path) -> bool {
 /// [`fit_noise`] of the fit in `fit_dir`: the recording, its motor-speed
 /// noise following the speed law `noise.json` measured (if any).
 fn load_noise(fit_dir: &Path) -> Result<(Option<whippyflight_sim::noise::Noise>, Option<Voltage>), String> {
-    use whippyflight_sim::noise::{Noise, SpeedLaw};
-    let info = std::fs::read(fit_dir.join(NOISE_INFO))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .unwrap_or_default();
-    let law = &info["motor_noise_speed"];
-    let law = law["reference_rps"]
-        .as_f64()
-        .zip(law["exponent"].as_f64())
-        .map(|(reference, exponent)| SpeedLaw { reference: quantity!(reference, rot / s), exponent });
-    let noise = match std::fs::read(fit_dir.join(NOISE)) {
-        Ok(bytes) => Some(Noise::from_bytes(&bytes, quantity!(0.0, s), 1.0, 1.0)?.with_speed_law(law)?),
-        Err(_) => None,
-    };
-    let bf_rough_v = info["bf_rough_v"].as_f64().map(|v| quantity!(v, V));
-    Ok((noise, bf_rough_v))
+    let (noise, info) = whippyflight_sim::noise::Noise::load_fit(fit_dir)?;
+    Ok((noise, info["bf_rough_v"].as_f64().map(|v| quantity!(v, V))))
 }
 
 fn load_blob(path: &Path) -> Result<whippyflight_control::gains::GainStorage, String> {
@@ -1634,14 +1707,14 @@ fn load_blob_bytes(path: &Path, bytes: &[u8]) -> Result<whippyflight_control::ga
 fn fly_flicks(
     dir: &Path,
     max_rates: Option<MaxRates>,
-    stick_tracking: Option<f32>,
+    brake_margin_pct: Option<f32>,
     motor_lpf: Option<Freq>,
     min_rise: Option<Millis>,
     feedback: FlickFeedback,
     conditions: FlickConditions,
 ) -> Result<FlickReport, String> {
     conditions.check()?;
-    use whippyflight_control::setpoint::target_limits;
+    use whippyflight_control::setpoint::{MAX_BRAKE_MARGIN, target_limits};
     use whippyflight_sim::{flick, margin};
 
     let fit = std::fs::read_to_string(dir.join(GAINS_FIT))
@@ -1649,13 +1722,13 @@ fn fly_flicks(
         .trim()
         .to_owned();
     let mut model = fit_model(dir, &fit)?;
-    let stick_tracking_from = match stick_tracking {
-        Some(lambda) if lambda.is_finite() && lambda > 0.0 => {
-            model.stick_tracking = lambda;
-            "fc"
+    let (brake_margin_pct, brake_margin_from) = match brake_margin_pct {
+        Some(pct) if (0.0..=100.0 * MAX_BRAKE_MARGIN).contains(&pct) => {
+            model.brake_margin = 0.01 * pct;
+            (pct, "fc")
         }
-        Some(lambda) => return Err(format!("bad stick tracking {lambda}")),
-        None => "log",
+        Some(pct) => return Err(format!("bad brake margin {pct}%")),
+        None => ((100.0 * model.brake_margin).round(), "log"),
     };
     let motor_lpf_from = match motor_lpf {
         Some(hz) if value!(hz, Hz).is_finite() && hz >= quantity!(0.0, Hz) => {
@@ -1695,10 +1768,10 @@ fn fly_flicks(
     if rates_rps.iter().any(|r| !(r.is_finite() && *r > 0.0)) {
         return Err(format!("bad max rates {rates_rps:?} rot/s"));
     }
-    if let Some(rise) = min_rise {
-        if !(quantity!(0.0, ms) < rise && rise <= MAX_MIN_RISE) {
-            return Err(format!("bad stick rise {} ms", value!(rise, ms)));
-        }
+    if let Some(rise) = min_rise
+        && !(quantity!(0.0, ms) < rise && rise <= MAX_MIN_RISE)
+    {
+        return Err(format!("bad stick rise {} ms", value!(rise, ms)));
     }
     let (noise, bf_rough_v) = fit_noise(dir, &fit)?;
     let cutoffs = margin::pt1_cutoffs(&model).ok();
@@ -1746,7 +1819,10 @@ fn fly_flicks(
         gyro_filter: if gyro_filtered { cutoffs.as_deref().unwrap_or_default() } else { &[] },
         noise: flick_noise.as_ref(),
         noisy_flights: conditions.noisy_flights,
-        cg_shift: conditions.cg_shift_pct.map(|p| p / 100.0),
+        cg_shift: conditions.cg_shift_pct.map(|p| {
+            let fraction: Fraction = rescale(p);
+            f64::from(fraction)
+        }),
         turbulence: turbulence.map(|t| flick::Turbulence {
             rms: t.rms,
             bandwidth: t.hz,
@@ -1812,7 +1888,7 @@ fn fly_flicks(
         .collect();
     let flown = |delay: Time| rescale(whippyflight_sim::plant::DelayLine::<()>::flown(delay, loop_dt));
     Ok(FlickReport {
-        version: 18,
+        version: 19,
         fit,
         min_rise_ms: min_rise,
         feedback,
@@ -1830,8 +1906,8 @@ fn fly_flicks(
         slew,
         jerk,
         rates_from,
-        stick_tracking: model.stick_tracking,
-        stick_tracking_from: stick_tracking_from.into(),
+        brake_margin_pct,
+        brake_margin_from: brake_margin_from.into(),
         motor_lpf_hz: model.motor_lpf,
         motor_lpf_from: motor_lpf_from.into(),
         bf_rough_v,
@@ -1845,8 +1921,8 @@ fn fly_flicks(
 
 /// Fly the computed gains through a full-stick flick each way per axis on the
 /// plant of the fit they came from; writes and returns `gains/flicks.json`.
-/// `stick_tracking` and `motor_lpf_hz` override the λ and the motor-speed
-/// low-pass (0 for off) the fit's logs were flown with, and
+/// `brake_margin_pct` and `motor_lpf_hz` override the brake margin and the
+/// motor-speed low-pass (0 for off) the fit's logs were flown with, and
 /// `min_rise_ms` slows sticks the target limits would allow faster, and
 /// `feedback` picks the feedback gains flown (all if None), in `conditions`
 /// (the defaults if None).
@@ -1854,7 +1930,7 @@ fn fly_flicks(
 pub async fn whippyflight_flicks(
     workdir: String,
     max_rates: Option<MaxRates>,
-    stick_tracking: Option<f32>,
+    brake_margin_pct: Option<f32>,
     motor_lpf_hz: Option<f64>,
     min_rise_ms: Option<f64>,
     feedback: Option<FlickFeedback>,
@@ -1866,7 +1942,7 @@ pub async fn whippyflight_flicks(
         let report = fly_flicks(
             &dir,
             max_rates,
-            stick_tracking,
+            brake_margin_pct,
             motor_lpf_hz.map(|hz| quantity!(hz, Hz)),
             min_rise,
             feedback.unwrap_or_default(),
@@ -1880,39 +1956,52 @@ pub async fn whippyflight_flicks(
     .map_err(|e| e.to_string())?
 }
 
-/// front_wfg.py's `front.json`.
+/// A front's `front.json` ([`Job::Front`]).
 #[derive(Deserialize)]
 struct FrontIndex {
+    #[serde(default)]
+    group: FrontGroup,
+    /// The other group's weights, held; None from fronts that predate the groups.
+    #[serde(default)]
+    held: Option<Excursions>,
     #[serde(with = "plain")]
     dt: Time,
-    /// The σ_rate and time constants every point's gains were computed with, the
-    /// job's or derived for the fit.
-    #[serde(with = "plain")]
-    sigma_rate: Rate,
-    /// σ_rate derived at this front's τ_int, dt and grid; None from fronts that
-    /// predate recording it.
-    #[serde(default, with = "plain")]
-    derived_sigma_rate: Option<Rate>,
+    /// The time constants every point's gains were computed with; τ_deriv
+    /// the airframe's.
     #[serde(with = "plain")]
     tau_deriv: Time,
     #[serde(with = "plain")]
     tau_int: Time,
-    /// τ_deriv derived at this front's σ_rate, τ_int, dt and grid; None from
-    /// fronts that predate recording it.
-    #[serde(default, with = "plain")]
-    derived_tau_deriv: Option<Time>,
+    /// The feedforward horizon every point's gains were computed with.
+    #[serde(default = "default_ff_horizon", with = "plain")]
+    ff_horizon: Time,
     /// Absent from fronts computed before these were recorded.
     #[serde(default)]
     resolution: Option<u8>,
     #[serde(default, with = "plain")]
     idle_rps: Option<Rate>,
+    /// Whether the gains are the structured LQR's; false from fronts that predate it.
+    #[serde(default)]
+    structured: bool,
+    /// Whether the LQR weighed the fit's gyro noise.
+    #[serde(default = "weighs_gyro_noise")]
+    gyro_noise: bool,
     points: Vec<FrontBlob>,
+}
+
+/// One group's weights.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Excursions {
+    #[serde(with = "plain")]
+    sigma_rate: Rate,
+    #[serde(with = "plain")]
+    sigma_int: Angle,
 }
 
 #[derive(Deserialize)]
 struct FrontBlob {
     #[serde(with = "plain")]
-    sigma_deriv: AngAccel,
+    sigma_rate: Rate,
     #[serde(with = "plain")]
     sigma_int: Angle,
     grid: [u8; 2],
@@ -1923,52 +2012,57 @@ struct FrontBlob {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct FrontPoint {
     #[serde(with = "plain")]
-    sigma_deriv: AngAccel,
+    sigma_rate: Rate,
     #[serde(with = "plain")]
     sigma_int: Angle,
-    /// Its [σ_deriv level, σ_int level] on the grid.
+    /// Its [σ_rate level, σ_int level] on the grid.
     grid: [u8; 2],
-    /// How long a roll knock takes to die out, ∫|rate| / knock.
+    /// How long a knock on the group's knock axis (roll, or yaw) takes to die
+    /// out, ∫|rate| / knock.
     #[serde(with = "plain")]
     kick_iae_ms: Millis,
     /// Motor roughness the fit's sensor noise causes at hover; None without its noise.
     #[serde(with = "plain")]
     rough_v: Option<Voltage>,
-    /// As [`FlickReport::delay_margin_ms`].
+    /// As [`FlickReport::delay_margin_ms`], the delay on the group's axes only.
     #[serde(with = "plain")]
     delay_margin_ms: Millis,
-    /// As [`FlickReport::trim_deg`].
+    /// As [`FlickReport::trim_deg`], on the group's trim axis (pitch, or yaw).
     #[serde(with = "plain")]
     trim_deg: Degrees,
 }
 
-/// `fits/<fit>/front/scores.json`.
+/// `fits/<fit>/front/scores.json`, or `yaw_front/`'s.
 #[derive(Serialize, Deserialize)]
 pub struct FrontReport {
     version: u32,
     fit: String,
-    /// The loop period, σ_rate and time constants every point's gains were computed for.
+    group: FrontGroup,
+    /// As [`FrontIndex::held`].
+    held: Option<Excursions>,
+    /// The loop period and time constants every point's gains were computed for.
     #[serde(with = "plain")]
     dt: Time,
-    #[serde(with = "plain")]
-    sigma_rate: Rate,
-    /// As [`FrontIndex::derived_sigma_rate`].
-    #[serde(default, with = "plain")]
-    derived_sigma_rate: Option<Rate>,
     #[serde(with = "plain")]
     tau_deriv: Time,
     #[serde(with = "plain")]
     tau_int: Time,
-    /// As [`FrontIndex::derived_tau_deriv`].
-    #[serde(default, with = "plain")]
-    derived_tau_deriv: Option<Time>,
+    /// As [`FrontIndex::ff_horizon`].
+    #[serde(default = "default_ff_horizon", with = "plain")]
+    ff_horizon: Time,
     /// The [`Grid`] they were scheduled over; None if the front predates recording it.
     #[serde(default)]
     resolution: Option<u8>,
     #[serde(default, with = "plain")]
     idle_rps: Option<Rate>,
+    /// As [`FrontIndex::structured`].
+    #[serde(default)]
+    structured: bool,
+    /// As [`FrontIndex::gyro_noise`].
+    gyro_noise: bool,
     /// Whether the fit's gyro filters were modeled; the measures are without them if not.
     gyro_filters: bool,
+    /// The most delay margin measured: a point at it has at least that much.
     #[serde(with = "plain")]
     max_margin_ms: Millis,
     #[serde(with = "plain")]
@@ -1976,34 +2070,41 @@ pub struct FrontReport {
     points: Vec<FrontPoint>,
 }
 
-fn front_index(dir: &Path, fit: &str) -> Result<(PathBuf, FrontIndex), String> {
-    let front = dir.join(FITS_DIR).join(plain_name(fit)?).join(FRONT_DIR);
-    let index = serde_json::from_slice(&read_file(&front.join(FRONT_INDEX))?)
+fn front_index(dir: &Path, fit: &str, group: FrontGroup) -> Result<(PathBuf, FrontIndex), String> {
+    let front = dir.join(FITS_DIR).join(plain_name(fit)?).join(group.dir());
+    let index: FrontIndex = serde_json::from_slice(&read_file(&front.join(FRONT_INDEX))?)
         .map_err(|e| format!("{FRONT_INDEX}: {e}"))?;
+    if index.group != group {
+        return Err(format!("{} holds a {:?} front", group.dir(), index.group));
+    }
     Ok((front, index))
 }
 
-fn score_front(dir: &Path, fit: &str) -> Result<FrontReport, String> {
+/// The version of [`FrontReport`]'s layout.
+const FRONT_VERSION: u32 = 8;
+
+fn score_front(dir: &Path, fit: &str, group: FrontGroup) -> Result<FrontReport, String> {
     use whippyflight_sim::margin;
 
-    let (front, index) = front_index(dir, fit)?;
+    let (front, index) = front_index(dir, fit, group)?;
     let model = fit_model(dir, fit)?;
     let (noise, bf_rough_v) = fit_noise(dir, fit)?;
     let cutoffs = margin::pt1_cutoffs(&model).ok();
     let gyro_filters = cutoffs.is_some();
     let cutoffs = cutoffs.unwrap_or_default();
+    let axes = group.sim();
     let score = |blob: &FrontBlob| -> Result<FrontPoint, String> {
         let gains = load_blob(&front.join(plain_name(&blob.wfg)?))?;
         Ok(FrontPoint {
-            sigma_deriv: blob.sigma_deriv,
+            sigma_rate: blob.sigma_rate,
             sigma_int: blob.sigma_int,
             grid: blob.grid,
-            kick_iae_ms: margin::kick_iae(&gains, &model, &cutoffs),
+            kick_iae_ms: margin::group_kick_iae(&gains, &model, &cutoffs, axes),
             rough_v: noise
                 .as_ref()
                 .map(|n| margin::hover_roughness(&gains, &model, &cutoffs, n)),
-            delay_margin_ms: margin::delay_margin(&gains, &model, &cutoffs),
-            trim_deg: rescale(margin::trim(&gains, &model, &cutoffs).0),
+            delay_margin_ms: margin::group_delay_margin(&gains, &model, &cutoffs, axes),
+            trim_deg: rescale(margin::group_trim(&gains, &model, &cutoffs, axes).0),
         })
     };
     let workers = thread::available_parallelism().map_or(1, |n| n.get());
@@ -2026,68 +2127,99 @@ fn score_front(dir: &Path, fit: &str) -> Result<FrontReport, String> {
     .flatten()
     .collect();
     Ok(FrontReport {
-        version: 2,
+        version: FRONT_VERSION,
         fit: fit.to_owned(),
+        group,
+        held: index.held,
         dt: index.dt,
-        sigma_rate: index.sigma_rate,
-        derived_sigma_rate: index.derived_sigma_rate,
         tau_deriv: index.tau_deriv,
         tau_int: index.tau_int,
-        derived_tau_deriv: index.derived_tau_deriv,
+        ff_horizon: index.ff_horizon,
         resolution: index.resolution,
         idle_rps: index.idle_rps,
+        structured: index.structured,
+        gyro_noise: index.gyro_noise,
         gyro_filters,
-        max_margin_ms: margin::MAX_MARGIN,
+        max_margin_ms: margin::margin_cap(&model, index.dt),
         bf_rough_v,
         points,
     })
 }
 
-/// Score the gains front_wfg.py computed for `fit` (the [`Job::Front`]);
-/// writes and returns `fits/<fit>/front/scores.json`.
+/// What sets the derivative filter's time constant on a fit's airframe
+/// ([`whippyflight_design::plant::derivative_delays`]).
+#[derive(Serialize)]
+pub struct DerivativeTrace {
+    #[serde(with = "plain")]
+    tau: Time,
+    stages: Vec<DerivativeStage>,
+}
+
+#[derive(Serialize)]
+pub struct DerivativeStage {
+    /// "gyro" or "dterm".
+    source: &'static str,
+    kind: String,
+    #[serde(with = "plain")]
+    cutoff: Freq,
+    /// The top of its dynamic range, where it has one; it's held at its cutoff.
+    #[serde(with = "plain")]
+    max_cutoff: Option<Freq>,
+    /// Whether the fit recorded it; a default stands in if not.
+    recorded: bool,
+    #[serde(with = "plain")]
+    delay: Time,
+}
+
+fn derivative_trace(dir: &Path, fit: &str) -> Result<DerivativeTrace, String> {
+    use whippyflight_design::plant::{self, DelaySource};
+    let (fit, _) = design_fit(dir, fit)?;
+    let stages: Vec<DerivativeStage> = plant::derivative_delays(&fit)?
+        .into_iter()
+        .map(|d| DerivativeStage {
+            source: match d.source {
+                DelaySource::Gyro => "gyro",
+                DelaySource::DTerm => "dterm",
+            },
+            kind: d.kind,
+            cutoff: d.cutoff,
+            max_cutoff: d.max_cutoff,
+            recorded: d.recorded,
+            delay: d.delay,
+        })
+        .collect();
+    let tau = stages.iter().map(|s| s.delay).reduce(|a, b| a + b).ok_or("the airframe has no gyro or D-term low-pass stages")?;
+    Ok(DerivativeTrace { tau, stages })
+}
+
+/// What sets the derivative filter's time constant on `fit`'s airframe.
 #[tauri::command]
-pub async fn whippyflight_front(workdir: String, fit: String) -> Result<FrontReport, String> {
+pub async fn whippyflight_derivative(workdir: String, fit: String) -> Result<DerivativeTrace, String> {
     let dir = self::workdir(&workdir)?;
+    tauri::async_runtime::spawn_blocking(move || derivative_trace(&dir, &fit))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Score the gains of `fit`'s `group` front (the [`Job::Front`]); writes and
+/// returns its `scores.json`.
+#[tauri::command]
+pub async fn whippyflight_front(workdir: String, fit: String, group: Option<FrontGroup>) -> Result<FrontReport, String> {
+    let dir = self::workdir(&workdir)?;
+    let group = group.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        let report = score_front(&dir, &fit)?;
+        let report = score_front(&dir, &fit, group)?;
         let json = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
         let path = dir
             .join(FITS_DIR)
-            .join(&fit)
-            .join(FRONT_DIR)
+            .join(plain_name(&fit)?)
+            .join(group.dir())
             .join(FRONT_SCORES);
         std::fs::write(path, json).map_err(|e| e.to_string())?;
         Ok(report)
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-/// Make point `index` of `fit`'s front the gains, as if [`Job::Gen`] had
-/// computed them with its weights.
-#[tauri::command]
-pub fn whippyflight_use_front(workdir: String, fit: String, index: usize) -> Result<(), String> {
-    let dir = self::workdir(&workdir)?;
-    let (front, front_index) = front_index(&dir, &fit)?;
-    let blob = front_index
-        .points
-        .get(index)
-        .ok_or_else(|| format!("no point {index} on the front of {fit}"))?;
-    let bytes = read_file(&front.join(plain_name(&blob.wfg)?))?;
-    clear_gains_records(&dir);
-    std::fs::create_dir_all(dir.join("gains")).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(GAINS), bytes).map_err(|e| e.to_string())?;
-    record_gains(
-        &dir,
-        &fit,
-        &Weights {
-            sigma_rate: front_index.sigma_rate,
-            sigma_deriv: blob.sigma_deriv,
-            sigma_int: blob.sigma_int,
-            tau_deriv: front_index.tau_deriv,
-            tau_int: front_index.tau_int,
-        },
-    )
 }
 
 fn percent_decode(text: &str) -> Result<String, String> {
@@ -2228,11 +2360,13 @@ mod tests {
     }
 
     const WEIGHTS: Weights = Weights {
-        sigma_rate: quantity!(5.0, rot / s),
-        sigma_deriv: quantity!(10.0, rot / s ^ 2),
-        sigma_int: quantity!(0.06, rot),
-        tau_deriv: quantity!(0.02, s),
+        sigma_rate: quantity!(1.0, rot / s),
+        sigma_int: quantity!(0.002, rot),
+        yaw_sigma_rate: None,
+        yaw_sigma_int: None,
         tau_int: quantity!(5.0, s),
+        ff_horizon: quantity!(0.005, s),
+        gyro_noise: true,
     };
 
     const GRID: Grid = Grid {
@@ -2244,19 +2378,23 @@ mod tests {
     fn parses_webview_jobs() {
         let job: Job = serde_json::from_str(
             r#"{"kind": "gen", "dt": 3.125e-4, "fit": "a", "grid": {"resolution": 4, "idleRps": 180},
-                "weights": {"sigmaRate": 5, "sigmaDeriv": 15, "sigmaInt": 0.06, "tauDeriv": 0.02,
-                            "tauInt": 10}}"#,
+                "weights": {"sigmaRate": 5, "sigmaInt": 0.06, "tauInt": 10}}"#,
         )
         .unwrap();
         let Job::Gen { dt, weights, grid, .. } = job else {
             panic!("not a gen job");
         };
         assert_eq!(dt, Some(quantity!(3.125e-4, s)));
-        assert_eq!(weights.sigma_deriv, quantity!(15.0, rot / s ^ 2));
+        assert_eq!(weights.sigma_rate, quantity!(5.0, rot / s));
         assert_eq!(weights.tau_int, quantity!(10.0, s));
         assert_eq!(grid.idle_rps, quantity!(180.0, rot / s));
+        assert_eq!(weights.yaw_sigma_rate, None);
+        assert_eq!(weights.ff_horizon, whippyflight_design::blob::DEFAULT_FF_HORIZON);
+        let design = weights.design().unwrap();
+        assert_eq!(design.yaw.int, design.pitch_roll.int);
         let job: Job = serde_json::from_str(
-            r#"{"kind": "front", "dt": null, "fit": "a", "sigmaRate": null, "tauInt": 5,
+            r#"{"kind": "front", "dt": null, "fit": "a",
+                "weights": {"sigmaRate": 5, "sigmaInt": 0.06, "tauInt": 5},
                 "grid": {"resolution": 4, "idleRps": 0}}"#,
         )
         .unwrap();
@@ -2264,51 +2402,42 @@ mod tests {
             job,
             Job::Front {
                 dt: None,
-                sigma_rate: None,
-                tau_deriv: None,
+                group: FrontGroup::PitchRoll,
                 ..
             }
         ));
         let job: Job = serde_json::from_str(
-            r#"{"kind": "front", "fit": "a", "sigmaRate": 5, "derivedSigmaRate": 4.8, "tauInt": 5,
-                "tauDeriv": 0.015, "derivedTauDeriv": 0.0125, "grid": {"resolution": 4, "idleRps": 0}}"#,
+            r#"{"kind": "front", "fit": "a", "group": "yaw", "grid": {"resolution": 4, "idleRps": 0},
+                "weights": {"sigmaRate": 5, "sigmaInt": 0.06, "yawSigmaRate": 0.15, "yawSigmaInt": 0.1,
+                            "tauInt": 5, "ffHorizon": 0.0025}}"#,
         )
         .unwrap();
-        let Job::Front {
-            sigma_rate,
-            derived_sigma_rate,
-            tau_deriv,
-            derived_tau_deriv,
-            ..
-        } = job
-        else {
+        let Job::Front { group, weights, .. } = job else {
             panic!("not a front job");
         };
-        assert_eq!(sigma_rate, Some(quantity!(5.0, rot / s)));
-        assert_eq!(derived_sigma_rate, Some(quantity!(4.8, rot / s)));
-        assert_eq!(tau_deriv, Some(quantity!(0.015, s)));
-        assert_eq!(derived_tau_deriv, Some(quantity!(0.0125, s)));
-        assert_eq!(
-            derivable_args("--sigma-rate", Some(5.0), Some(4.8)).unwrap(),
-            ["--sigma-rate", "5e0", "--derived-sigma-rate", "4.8e0"]
-        );
-        assert!(derivable_args("--sigma-rate", None, None).unwrap().is_empty());
-        assert!(derivable_args("--sigma-rate", None, Some(4.8)).is_err());
+        assert_eq!(group, FrontGroup::Yaw);
+        assert_eq!(weights.yaw_sigma_int, Some(quantity!(0.1, rot)));
+        assert_eq!(weights.ff_horizon, quantity!(0.0025, s));
+        assert_eq!(weights.design().unwrap().yaw.rate, quantity!(0.15, rot / s));
+        let bad = Weights {
+            yaw_sigma_int: Some(quantity!(0.0, rot)),
+            ..WEIGHTS
+        };
+        assert!(bad.design().is_err());
         let rates: MaxRates = serde_json::from_str(r#"{"rps": [2, 1.5, 1], "from": "fc"}"#).unwrap();
         assert_eq!(rates.rps[1], quantity!(1.5, rot / s));
         assert!(serde_json::from_str::<MaxRates>(r#"{"rps": [2, 1.5], "from": "fc"}"#).is_err());
     }
 
     #[test]
-    fn grid_args_are_checked() {
-        assert_eq!(
-            grid_args(&Grid {
-                resolution: 4,
-                idle_rps: quantity!(130.0, rot / s)
-            })
-            .unwrap(),
-            ["--resolution", "4", "--idle-rps", "1.3e2"]
-        );
+    fn grids_are_checked() {
+        let spec = grid_spec(&Grid {
+            resolution: 4,
+            idle_rps: quantity!(130.0, rot / s),
+        })
+        .unwrap();
+        assert_eq!(spec.resolution, 4);
+        assert_eq!(spec.idle, quantity!(130.0, rot / s));
         for bad in [
             Grid {
                 resolution: 1,
@@ -2327,7 +2456,7 @@ mod tests {
                 ..GRID
             },
         ] {
-            assert!(grid_args(&bad).is_err(), "{bad:?}");
+            assert!(grid_spec(&bad).is_err(), "{bad:?}");
         }
     }
 
@@ -2372,20 +2501,33 @@ mod tests {
             Job::Front {
                 dt: None,
                 fit: "flight_1".into(),
-                sigma_rate: None,
-                derived_sigma_rate: None,
-                tau_int: WEIGHTS.tau_int,
-                tau_deriv: None,
-                derived_tau_deriv: None,
+                group: FrontGroup::PitchRoll,
+                weights: WEIGHTS,
+                grid: GRID,
+            },
+            Job::Front {
+                dt: None,
+                fit: "flight_1".into(),
+                group: FrontGroup::Yaw,
+                weights: WEIGHTS,
                 grid: GRID,
             },
         ];
-        for job in &jobs {
-            let args = job_args(&dir, job).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let say = |line: &str| eprintln!("{line}");
+        let control = whippyflight_design::par::Control { cancel: &cancel, progress: &say };
+        let run = |job: &Job| {
             before_job(&dir, job);
-            let status = python_command(&toolchain).args(args).status().unwrap();
-            assert!(status.success());
+            if in_process(job) {
+                run_design(&dir, job, &control).unwrap();
+            } else {
+                let status = python_command(&toolchain).args(job_args(&dir, job).unwrap()).status().unwrap();
+                assert!(status.success());
+            }
             after_job(&dir, job).unwrap();
+        };
+        for job in &jobs {
+            run(job);
         }
         let report = fly_flicks(&dir, None, None, None, None, ALL, FlickConditions::default()).unwrap();
         std::fs::write(dir.join(FLICKS), serde_json::to_vec(&report).unwrap()).unwrap();
@@ -2428,7 +2570,7 @@ mod tests {
         assert!(fit.plots.contains(&"roll.png".to_string()));
 
         let started = std::time::Instant::now();
-        let front = score_front(&dir, "flight_1").unwrap();
+        let front = score_front(&dir, "flight_1", FrontGroup::PitchRoll).unwrap();
         eprintln!(
             "{} points scored in {:?}",
             front.points.len(),
@@ -2442,61 +2584,100 @@ mod tests {
         assert_eq!(front.resolution, Some(GRID.resolution));
         assert_eq!(front.idle_rps, Some(GRID.idle_rps));
         assert_eq!(front.tau_int, WEIGHTS.tau_int);
-        assert!(front.tau_deriv > quantity!(0.0, s) && front.tau_deriv < front.tau_int);
-        assert_eq!(front.derived_tau_deriv, Some(front.tau_deriv));
-        assert_eq!(front.derived_sigma_rate, Some(front.sigma_rate));
-        assert!(front.sigma_rate > quantity!(0.0, rot / s));
+        assert_eq!(front.ff_horizon, WEIGHTS.ff_horizon);
+        let tau_deriv = whippyflight_design::plant::derivative_tau(&design_fit(&dir, "flight_1").unwrap().0, front.dt).unwrap();
+        assert_eq!(front.tau_deriv, tau_deriv);
         let at = |grid: [u8; 2]| front.points.iter().position(|p| p.grid == grid).unwrap();
         let p = |i: usize| &front.points[i];
         for point in &front.points {
             eprintln!("{point:?}");
         }
-        let (deriv_levels, int_levels) = front.points.iter().fold((0, 0), |(d, i), p| {
-            (d.max(p.grid[0] + 1), i.max(p.grid[1] + 1))
+        let (rate_levels, int_levels) = front.points.iter().fold((0, 0), |(r, i), p| {
+            (r.max(p.grid[0] + 1), i.max(p.grid[1] + 1))
         });
         // Stiffer rejects a knock faster and is rougher; a firmer integral holds
         // attitude closer.
-        let (stiff, smooth) = (p(at([deriv_levels - 1, 0])), p(at([0, 0])));
+        let (stiff, smooth) = (p(at([rate_levels - 1, 0])), p(at([0, 0])));
         assert!(stiff.kick_iae_ms < smooth.kick_iae_ms);
         assert!(stiff.rough_v.unwrap() > smooth.rough_v.unwrap());
         let (firm, loose) = (p(at([0, int_levels - 1])), p(at([0, 0])));
         assert!(firm.trim_deg < loose.trim_deg);
 
-        // A front point's gains are the Gen job's at its weights.
-        let mine = at([deriv_levels / 2, int_levels / 2]);
+        // A front point's gains are the Gen job's at its weights, solved over the grid.
+        assert!(front.structured);
+        let mine = at([rate_levels / 2, int_levels / 2]);
+        let held = front.held.unwrap();
+        assert_eq!(held.sigma_int, WEIGHTS.sigma_int);
+
+        // The yaw front holds pitch and roll at the weights, and scores yaw alone.
+        let yaw = score_front(&dir, "flight_1", FrontGroup::Yaw).unwrap();
+        assert_eq!(yaw.group, FrontGroup::Yaw);
+        assert!(yaw.points.len() > 1);
+        assert_eq!(yaw.tau_deriv, tau_deriv);
+        assert!(yaw.points.iter().all(|p| p.delay_margin_ms <= yaw.max_margin_ms));
+        assert!(score_front(&dir, "flight_1", FrontGroup::PitchRoll).unwrap().points.len() == front.points.len());
+
         let weights = Weights {
-            sigma_rate: front.sigma_rate,
-            sigma_deriv: p(mine).sigma_deriv,
+            sigma_rate: p(mine).sigma_rate,
             sigma_int: p(mine).sigma_int,
-            tau_deriv: front.tau_deriv,
+            yaw_sigma_rate: Some(yaw.points[0].sigma_rate),
+            yaw_sigma_int: Some(yaw.points[0].sigma_int),
             tau_int: front.tau_int,
+            ff_horizon: front.ff_horizon,
+            gyro_noise: true,
         };
-        whippyflight_use_front(dir.to_string_lossy().into_owned(), "flight_1".into(), mine)
-            .unwrap();
-        let picked = std::fs::read(dir.join(GAINS)).unwrap();
-        let ws = whippyflight_workspace(dir.to_string_lossy().into_owned()).unwrap();
-        assert_eq!(ws.gains_weights, Some(weights));
-        let regen = Job::Gen {
-            dt: None,
+        run(&Job::Gen {
+            dt: Some(front.dt),
             fit: "flight_1".into(),
             weights,
             grid: GRID,
-        };
-        before_job(&dir, &regen);
-        let status = python_command(&toolchain)
-            .args(job_args(&dir, &regen).unwrap())
-            .status()
-            .unwrap();
-        assert!(status.success());
-        after_job(&dir, &regen).unwrap();
-        assert_eq!(std::fs::read(dir.join(GAINS)).unwrap(), picked);
+        });
+        let ws = whippyflight_workspace(dir.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(ws.gains_weights, Some(weights));
         assert_eq!(ws.gains_fit.as_deref(), Some("flight_1"));
         assert!(!ws.has_flicks);
-        let index = front.points.len();
-        assert!(
-            whippyflight_use_front(dir.to_string_lossy().into_owned(), "flight_1".into(), index)
-                .is_err()
-        );
+        let model = fit_model(&dir, "flight_1").unwrap();
+        let cutoffs = whippyflight_sim::margin::pt1_cutoffs(&model).unwrap();
+        let gains = load_blob(&dir.join(GAINS)).unwrap();
+        let margin = whippyflight_sim::margin::delay_margin(&gains, &model, &cutoffs);
+        assert!(margin > quantity!(0.0, ms), "{margin:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn counts_the_feedforward_horizon_in_ticks() {
+        use whippyflight_design::blob::{horizon_ticks, DEFAULT_FF_HORIZON};
+        assert_eq!(horizon_ticks(DEFAULT_FF_HORIZON, quantity!(6.25e-4, s)), Ok(8));
+        assert_eq!(horizon_ticks(DEFAULT_FF_HORIZON, quantity!(3.125e-4, s)), Ok(16));
+        assert!(horizon_ticks(quantity!(0.0001, s), quantity!(3.125e-4, s)).is_err());
+        assert!(horizon_ticks(quantity!(0.1, s), quantity!(3.125e-4, s)).is_err());
+        assert!(horizon_ticks(quantity!(f64::NAN, s), quantity!(3.125e-4, s)).is_err());
+    }
+
+    #[test]
+    fn traces_the_derivative_filter() {
+        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../whippyflight/fixtures");
+        let dir = std::env::temp_dir().join(format!("whippyflight-derivative-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("fits/meteor")).unwrap();
+        let mut coefficients: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tools.join("airframes/meteor65.json")).unwrap()).unwrap();
+        coefficients["latency"] = serde_json::json!({"actuator_ms": 0.31, "telemetry_ms": 3.23});
+        std::fs::write(dir.join("fits/meteor").join(COEFFICIENTS), coefficients.to_string()).unwrap();
+        let trace = derivative_trace(&dir, "meteor").unwrap();
+        let stages: Vec<_> = trace.stages.iter().map(|s| (s.source, s.recorded, s.max_cutoff.is_some())).collect();
+        // The fixture records its gyro stages (the first dynamic), not its D-term's.
+        assert_eq!(stages, [("gyro", true, true), ("gyro", true, false), ("dterm", false, false), ("dterm", false, false)]);
+        let sum = trace.stages.iter().map(|s| s.delay).reduce(|a, b| a + b).unwrap();
+        assert_eq!(trace.tau, sum);
+        let fit = whippyflight_design::fit::Fit::load(&dir.join("fits/meteor").join(COEFFICIENTS)).unwrap();
+        assert_eq!(trace.tau, whippyflight_design::plant::derivative_tau(&fit, quantity!(0.0005, s)).unwrap());
+        // A recorded D-term chain, its first stage dynamic.
+        coefficients["airframe"]["dterm_lpf"] =
+            serde_json::json!([{"type": "PT1", "hz": 75, "max_hz": 150}, {"type": "PT1", "hz": 150}]);
+        std::fs::write(dir.join("fits/meteor").join(COEFFICIENTS), coefficients.to_string()).unwrap();
+        let trace = derivative_trace(&dir, "meteor").unwrap();
+        let stages: Vec<_> = trace.stages.iter().map(|s| (s.source, s.recorded, s.max_cutoff.is_some())).collect();
+        assert_eq!(stages, [("gyro", true, true), ("gyro", true, false), ("dterm", true, true), ("dterm", true, false)]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2538,9 +2719,9 @@ mod tests {
         };
         let report = fly_flicks(&dir, rates(), None, None, None, ALL, FlickConditions::default()).unwrap();
         eprintln!("6 flicks in {:?}", started.elapsed());
-        // The panel's stick tracking replaces the logs'.
-        let retracked = fly_flicks(&dir, None, Some(1.0), None, None, ALL, FlickConditions::default()).unwrap();
-        assert!(fly_flicks(&dir, None, Some(0.0), None, None, ALL, FlickConditions::default()).is_err());
+        // The panel's brake margin replaces the logs'.
+        let rebraked = fly_flicks(&dir, None, Some(50.0), None, None, ALL, FlickConditions::default()).unwrap();
+        assert!(fly_flicks(&dir, None, Some(-1.0), None, None, ALL, FlickConditions::default()).is_err());
         // So does its motor-speed low-pass.
         let refiltered = fly_flicks(&dir, None, None, Some(quantity!(20.0, Hz)), None, ALL, FlickConditions::default()).unwrap();
         assert!(fly_flicks(&dir, None, None, Some(quantity!(-1.0, Hz)), None, ALL, FlickConditions::default()).is_err());
@@ -2558,7 +2739,7 @@ mod tests {
             motor_noise: false,
             motor_speed_noise_rms: Some(quantity!(1.0, rot / s)),
             noisy_flights: true,
-            cg_shift_pct: [0.0, 5.0],
+            cg_shift_pct: [quantity!(0.0, 0.01), quantity!(5.0, 0.01)],
             turbulence: true,
             ..FlickConditions::default()
         };
@@ -2618,11 +2799,11 @@ mod tests {
         assert_ne!(disturbed.flicks[0].response, report.flicks[0].response);
         assert_eq!(disturbed.delay_margin_ms, report.delay_margin_ms);
 
-        assert_eq!(report.stick_tracking_from, "log");
-        assert_ne!(report.stick_tracking, 1.0);
-        assert_eq!(retracked.stick_tracking_from, "fc");
-        assert_eq!(retracked.stick_tracking, 1.0);
-        assert_ne!(retracked.flicks[0].setpoint, report.flicks[0].setpoint);
+        assert_eq!(report.brake_margin_from, "log");
+        assert_ne!(report.brake_margin_pct, 50.0);
+        assert_eq!(rebraked.brake_margin_from, "fc");
+        assert_eq!(rebraked.brake_margin_pct, 50.0);
+        assert_ne!(rebraked.flicks[0].setpoint, report.flicks[0].setpoint);
         assert_eq!(report.motor_lpf_from, "log");
         assert_eq!(refiltered.motor_lpf_from, "fc");
         assert_eq!(value!(refiltered.motor_lpf_hz, Hz), 20.0);

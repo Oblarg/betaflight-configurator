@@ -34,6 +34,7 @@ export function makeBlob(tableBytes = 64, dt = 0.00025): Uint8Array {
     view.setFloat32(8, 50, true);
     view.setFloat32(0x0c, 400, true);
     view.setFloat32(0x10, dt, true);
+    view.setFloat32(0x18, 0.006, true);
     view.setUint32(0x1c, size, true);
     view.setUint32(size - 4, crc32(bytes.subarray(0, size - 4)), true);
     return bytes;

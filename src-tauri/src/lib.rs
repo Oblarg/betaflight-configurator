@@ -107,7 +107,7 @@ pub fn run() {
             whippyflight::whippyflight_import,
             whippyflight::whippyflight_flicks,
             whippyflight::whippyflight_front,
-            whippyflight::whippyflight_use_front,
+            whippyflight::whippyflight_derivative,
             whippyflight::whippyflight_reveal
         ]);
     #[cfg(not(target_os = "macos"))]
@@ -128,7 +128,7 @@ pub fn run() {
         whippyflight::whippyflight_import,
         whippyflight::whippyflight_flicks,
         whippyflight::whippyflight_front,
-        whippyflight::whippyflight_use_front,
+        whippyflight::whippyflight_derivative,
         whippyflight::whippyflight_reveal
     ]);
 

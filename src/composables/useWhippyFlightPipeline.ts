@@ -39,7 +39,6 @@ import {
     readFront,
     readAirframe,
     scoreFront,
-    applyFrontPoint,
     importFiles,
     pickFiles,
     readFlightIndex,
@@ -48,6 +47,7 @@ import {
     runJob,
     setupPython as setupPythonEnv,
     writeFile,
+    GRID_RESOLUTIONS,
     type Grid,
     type Job,
     type Toolchain,
@@ -59,7 +59,8 @@ import {
     type MaxRates,
     type RatesSource,
 } from "@/js/whippyflight/flicks";
-import { derivedSigmaRate, derivedTauDeriv, frontWeights } from "@/js/whippyflight/front";
+import { frontWeights, type FrontReport } from "@/js/whippyflight/front";
+import { WEIGHT_GROUPS, type WeightGroup } from "@/js/whippyflight/weights";
 import RateCurve from "@/js/RateCurve";
 import { fitId, listFlights, specOfLabel, unscannedLogs, type Flight } from "@/js/whippyflight/flights";
 import { parseGainBlob } from "@/js/whippyflight/protocol";
@@ -135,10 +136,10 @@ export interface WhippyFlightPipeline {
     runGains: () => Promise<void>;
     /** Fly the current gains through stick flicks (gains computed before flicks existed). */
     runFlicks: () => Promise<void>;
-    /** Compute gains over a grid of LQR weights from the shown fit, and score each. */
-    exploreFront: () => Promise<void>;
-    /** Make point `index` of the shown front the gains, and fly them through stick flicks. */
-    pickFrontPoint: (index: number) => Promise<void>;
+    /** Compute gains over a grid of `group`'s LQR weights from the shown fit, and score each. */
+    exploreFront: (group: WeightGroup) => Promise<void>;
+    /** Make point `index` of the shown fit's `group` front the gains, and fly them through stick flicks. */
+    pickFrontPoint: (group: WeightGroup, index: number) => Promise<void>;
     uploadGains: () => Promise<void>;
     cancel: () => Promise<void>;
     revealWorkdir: (sub?: string) => Promise<void>;
@@ -276,14 +277,29 @@ export function useWhippyFlightPipeline(): WhippyFlightPipeline {
         }
     }
 
-    /** Keep `front` on the active fit's, if it has one. */
+    function frontOf(group: WeightGroup): FrontReport | null {
+        return group === "yaw" ? store.yawFront : store.front;
+    }
+
+    function setFront(group: WeightGroup, report: FrontReport | null): void {
+        if (group === "yaw") {
+            store.yawFront = report;
+        } else {
+            store.front = report;
+        }
+    }
+
+    /** Keep the fronts on the active fit's, where it has them. */
     async function loadFront(): Promise<void> {
         const fit = store.activeFit;
         const entry = store.workspace?.fits.find((f) => f.id === fit);
-        if (!fit || !entry?.hasFront) {
-            store.front = null;
-        } else if (store.front?.fit !== fit) {
-            store.front = await readFront(store.settings.workdir, fit).catch(() => null);
+        for (const group of WEIGHT_GROUPS) {
+            const has = group === "yaw" ? entry?.hasYawFront : entry?.hasFront;
+            if (!fit || !has) {
+                setFront(group, null);
+            } else if (frontOf(group)?.fit !== fit) {
+                setFront(group, await readFront(store.settings.workdir, fit, group).catch(() => null));
+            }
         }
     }
 
@@ -503,64 +519,56 @@ export function useWhippyFlightPipeline(): WhippyFlightPipeline {
             store.gains = null;
             store.flicks = null;
             store.output = [];
+            // The gains weigh the fit's sensor noise.
+            await extractNoise(fit);
             await run({ kind: "gen", dt, fit, weights: { ...store.settings.weights }, grid: { ...gainsGrid.value } });
             await refreshWorkspace();
             await simulateFlicks();
         });
     }
 
-    function exploreFront(): Promise<void> {
+    function exploreFront(group: WeightGroup): Promise<void> {
         return step("front", async () => {
             const { fit, dt } = await gainsTarget();
-            const weights = store.settings.weights;
-            const prior = store.front?.fit === fit ? store.front : null;
-            const loopDt = gainsLoop.value?.dt ?? null;
-            // σ_rate and τ_deriv are derived again when the settings they were derived at change;
-            // one set by hand (not the last derived) is kept, else it follows the derived one.
-            const derivedRate = prior ? derivedSigmaRate(prior, weights, gainsGrid.value, loopDt) : null;
-            const rateByHand = prior?.derived_sigma_rate != null && weights.sigmaRate !== prior.derived_sigma_rate;
-            const sigmaRate = derivedRate !== null || rateByHand ? weights.sigmaRate : null;
-            const derivedTau =
-                prior && sigmaRate !== null ? derivedTauDeriv(prior, weights, gainsGrid.value, loopDt) : null;
-            const tauByHand = prior?.derived_tau_deriv != null && weights.tauDeriv !== prior.derived_tau_deriv;
-            const tauDeriv = derivedTau !== null || tauByHand ? weights.tauDeriv : null;
-            store.front = null;
+            setFront(group, null);
             store.output = [];
-            // Roughness needs the fit's sensor noise.
+            // The gains weigh the fit's sensor noise, and roughness needs it.
             await extractNoise(fit);
             await run({
                 kind: "front",
                 dt,
                 fit,
-                sigmaRate,
-                derivedSigmaRate: derivedRate,
-                tauInt: weights.tauInt,
-                tauDeriv,
-                derivedTauDeriv: derivedTau,
+                group,
+                weights: { ...store.settings.weights },
                 grid: { ...gainsGrid.value },
             });
-            const front = await scoreFront(store.settings.workdir, fit);
-            store.front = front;
-            store.settings.weights = {
-                ...store.settings.weights,
-                sigmaRate: sigmaRate ?? front.sigma_rate,
-                tauDeriv: tauDeriv ?? front.tau_deriv,
-            };
+            setFront(group, await scoreFront(store.settings.workdir, fit, group));
             await refreshWorkspace();
         });
     }
 
-    function pickFrontPoint(index: number): Promise<void> {
+    function pickFrontPoint(group: WeightGroup, index: number): Promise<void> {
         return step("gen", async () => {
-            const front = store.front;
+            const front = frontOf(group);
             const point = front?.points[index];
             if (!front || !point) {
                 return;
             }
-            await applyFrontPoint(store.settings.workdir, front.fit, index);
-            store.settings.weights = frontWeights(front, point);
+            const weights = frontWeights(front, point, store.settings.weights);
+            store.settings.weights = weights;
             store.gains = null;
             store.flicks = null;
+            store.output = [];
+            await run({
+                kind: "gen",
+                dt: front.dt,
+                fit: front.fit,
+                weights: { ...weights },
+                grid: {
+                    resolution: GRID_RESOLUTIONS.find((r) => r === front.resolution) ?? gainsGrid.value.resolution,
+                    idleRps: front.idle_rps ?? 0,
+                },
+            });
             await refreshWorkspace();
             await simulateFlicks();
         });
@@ -605,7 +613,7 @@ export function useWhippyFlightPipeline(): WhippyFlightPipeline {
         store.flicks = await flyFlicks(
             store.settings.workdir,
             rates,
-            store.stickTracking,
+            store.brakeMarginPct,
             store.motorLpfHz,
             store.settings.flickRiseMs,
             store.settings.flickFeedback,
