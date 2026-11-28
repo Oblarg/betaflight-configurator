@@ -292,6 +292,11 @@ export interface DerivativeTrace {
     stages: DerivativeStage[];
 }
 
+/** The motors' own throttle response at hover, ms, from the workspace gains; null without a motor model. */
+export function motorResponse(workdir: string): Promise<number | null> {
+    return invoke<number | null>("whippyflight_motor_response", { workdir });
+}
+
 export function derivativeTrace(workdir: string, fit: string): Promise<DerivativeTrace> {
     return invoke<DerivativeTrace>("whippyflight_derivative", { workdir, fit });
 }

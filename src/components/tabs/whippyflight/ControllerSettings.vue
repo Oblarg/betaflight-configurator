@@ -63,6 +63,51 @@
                     <span class="text-xs text-dimmed">{{ $t("whippyflightBatterySmoothingHint") }}</span>
                 </template>
 
+                <template v-if="has.fullStickCellVoltage">
+                    <span class="text-dimmed">{{ $t("whippyflightFullStickVoltage") }}</span>
+                    <div class="flex items-center gap-1">
+                        <UInputNumber
+                            v-model="draft.fullStickCellVoltage"
+                            :min="0"
+                            :max="(infos.fullStickCellVoltage?.max ?? 500) / 100"
+                            :step="0.05"
+                            :format-options="{ useGrouping: false, maximumFractionDigits: 2 }"
+                            :disabled="saving"
+                            size="xs"
+                            class="w-24"
+                        />
+                        <span class="text-xs text-dimmed w-6">{{
+                            draft.fullStickCellVoltage ? "V" : $t("whippyflightBatteryReading")
+                        }}</span>
+                    </div>
+                    <span class="text-xs text-dimmed">{{ $t("whippyflightFullStickVoltageHint") }}</span>
+                </template>
+
+                <template v-if="has.throttleResponseMs">
+                    <span class="text-dimmed">{{ $t("whippyflightThrottleResponse") }}</span>
+                    <div class="flex items-center gap-1">
+                        <UInputNumber
+                            v-model="draft.throttleResponseMs"
+                            :min="0"
+                            :max="infos.throttleResponseMs?.max ?? undefined"
+                            :step="1"
+                            :format-options="{ useGrouping: false }"
+                            :disabled="saving"
+                            size="xs"
+                            class="w-24"
+                        />
+                        <span class="text-xs text-dimmed w-6">{{
+                            draft.throttleResponseMs ? "ms" : $t("whippyflightOff")
+                        }}</span>
+                    </div>
+                    <span class="text-xs text-dimmed"
+                        >{{ $t("whippyflightThrottleResponseHint") }}
+                        <template v-if="motorResponseMs !== null">{{
+                            $t("whippyflightThrottleResponseOwn", { ms: Math.round(motorResponseMs) })
+                        }}</template></span
+                    >
+                </template>
+
                 <template v-if="has.brakeMargin">
                     <span class="text-dimmed">{{ $t("whippyflightBrakeMargin") }}</span>
                     <div class="flex items-center gap-1">
@@ -191,6 +236,7 @@ import {
     type CheckItem,
     type ControllerSettingKey,
 } from "@/js/whippyflight/fcSettings";
+import { motorResponse } from "@/js/whippyflight/pipeline";
 import type { WhippyFlightStatus } from "@/js/whippyflight/protocol";
 import { useWhippyFlightStore } from "@/stores/whippyflight";
 
@@ -206,6 +252,9 @@ interface Draft {
     enabled: boolean;
     motorLpfHz: number;
     vbatLpfHz: number;
+    /** Volts per cell. */
+    fullStickCellVoltage: number;
+    throttleResponseMs: number;
     brakeMargin: number;
     dropoutRampMs: number;
     scheduleEveryTick: boolean;
@@ -226,6 +275,8 @@ const draft = reactive<Draft>({
     enabled: true,
     motorLpfHz: 0,
     vbatLpfHz: 0,
+    fullStickCellVoltage: 0,
+    throttleResponseMs: 0,
     brakeMargin: 0,
     dropoutRampMs: 0,
     scheduleEveryTick: false,
@@ -251,6 +302,8 @@ function stored(): Draft {
         enabled: values.value[CONTROLLER_SETTINGS.enabled.name] === "ON",
         motorLpfHz: num("motorLpfHz"),
         vbatLpfHz: num("vbatLpfHz"),
+        fullStickCellVoltage: num("fullStickCellVoltage") / 100,
+        throttleResponseMs: num("throttleResponseMs"),
         brakeMargin: num("brakeMargin"),
         dropoutRampMs: num("dropoutRampMs"),
         scheduleEveryTick: values.value[CONTROLLER_SETTINGS.scheduleEveryTick.name] === "ON",
@@ -273,6 +326,8 @@ function asSettings(d: Draft): Record<ControllerSettingKey, string | number> {
         enabled: d.enabled ? "ON" : "OFF",
         motorLpfHz: d.motorLpfHz ?? 0,
         vbatLpfHz: d.vbatLpfHz ?? 0,
+        fullStickCellVoltage: Math.round((d.fullStickCellVoltage ?? 0) * 100),
+        throttleResponseMs: d.throttleResponseMs ?? 0,
         brakeMargin: d.brakeMargin ?? 0,
         dropoutRampMs: d.dropoutRampMs ?? 0,
         scheduleEveryTick: d.scheduleEveryTick ? "ON" : "OFF",
@@ -376,6 +431,23 @@ function fixLabel(item: CheckItem): string {
         interpolation: { escapeValue: false },
     });
 }
+
+/** The motors' own throttle response with the gains the FC flies, when the workspace has them. */
+const motorResponseMs = ref<number | null>(null);
+watch(
+    () => {
+        const gains = store.gains?.info;
+        const onFc = !!gains && gains.crc === props.status.blobCrc && gains.size === props.status.blobSize;
+        return onFc ? store.settings.workdir : "";
+    },
+    async (workdir) => {
+        motorResponseMs.value = null;
+        if (workdir) {
+            motorResponseMs.value = await motorResponse(workdir).catch(() => null);
+        }
+    },
+    { immediate: true },
+);
 
 // The flicks fly the brake margin entered here, so its effect shows before it is saved.
 watch(

@@ -33,6 +33,10 @@ export const CONTROLLER_SETTINGS = {
     enabled: { name: "whippyflight_enabled", reboot: true },
     motorLpfHz: { name: "whippyflight_rpm_lpf_hz", reboot: false },
     vbatLpfHz: { name: "whippyflight_vbat_lpf_hz", reboot: false },
+    /** Steady-state motor voltage per cell, 0.01 V, full stick holds; 0 is the battery reading. */
+    fullStickCellVoltage: { name: "whippyflight_full_stick_cell_voltage", reboot: false },
+    /** Time constant, ms, the motors follow a throttle step with; 0 is their own response. */
+    throttleResponseMs: { name: "whippyflight_throttle_response_ms", reboot: false },
     /** Percent of the stick target's jerk limit held back when it eases onto its goal. */
     brakeMargin: { name: "whippyflight_brake_margin", reboot: false },
     /** Longest ramp, ms, over lost RX packets to the next one. */

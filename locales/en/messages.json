@@ -568,6 +568,16 @@
     "whippyflightBatterySmoothingHint": {
         "message": "Low-pass cutoff on the battery voltage the controller converts its motor voltages to throttle with (0 turns it off). It has to follow the pack's sag during a flip: a reading that lags it gives the motors less voltage than planned while they are maxed out, which shows up as overshoot. Separate from Betaflight's vbat_display_lpf_period, which only feeds the OSD and warnings. Default 20 Hz."
     },
+    "whippyflightFullStickVoltage": { "message": "Full-stick voltage" },
+    "whippyflightFullStickVoltageHint": {
+        "message": "Steady-state motor voltage per cell that full throttle holds; the stick holds its share of it whatever the pack reads, so the same stick gives the same thrust as the pack drains. While the pack sags below it, the top of the stick runs out. 0 uses the pack's own voltage, so thrust per stick falls as it drains. Default 3.70 V."
+    },
+    "whippyflightBatteryReading": { "message": "pack" },
+    "whippyflightThrottleResponse": { "message": "Throttle response" },
+    "whippyflightThrottleResponseHint": {
+        "message": "Time constant the motors follow a throttle change with, driven through the fitted motor model: shorter than the motors' own response punches harder, longer softens the throttle. Below about a quarter of their own, most stick steps already run the motors at full voltage, so going shorter changes little. 0 leaves the motors their own response. Default 0."
+    },
+    "whippyflightThrottleResponseOwn": { "message": "With these gains the motors' own is about {{ms}} ms at hover." },
     "whippyflightBrakeMargin": { "message": "Brake margin" },
     "whippyflightBrakeMarginHint": {
         "message": "How much gentler than its jerk limit the stick target eases onto where the stick stopped, in percent. Raise it if the quad overshoots the end of fast rolls and flips because it can't brake as hard as its fit says; the target then starts slowing earlier. 0 brakes at the full limit. Default 0."

@@ -2231,6 +2231,35 @@ pub async fn whippyflight_derivative(workdir: String, fit: String) -> Result<Der
         .map_err(|e| e.to_string())?
 }
 
+/// The motors' own throttle response at hover, ms, from the workspace
+/// gains: the time constant of their reference model's motor decay there,
+/// which `whippyflight_throttle_response_ms` is set against.  `None` for
+/// gains without a hover speed or motor model.
+#[tauri::command]
+pub async fn whippyflight_motor_response(workdir: String) -> Result<Option<f64>, String> {
+    let dir = self::workdir(&workdir)?;
+    tauri::async_runtime::spawn_blocking(move || Ok(motor_response(&load_blob(&dir.join(GAINS))?)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn motor_response(gains: &whippyflight_control::gains::GainStorage) -> Option<f64> {
+    use whippyflight_control::interpolation::interpolate_gains;
+    if !(value!(gains.hover_rps, rot / s, f32) > 0.0) {
+        return None;
+    }
+    let speeds = gains
+        .thrust_balance
+        .map(|b| (gains.hover_rps * b).clamp(gains.header.min_rps, gains.header.max_rps));
+    let decay = interpolate_gains(&speeds, gains).ref_model.ad_ww;
+    let ad = f64::from(decay.iter().sum::<f32>() / 4.0);
+    if !(0.0 < ad && ad < 1.0) {
+        return None;
+    }
+    let dt: Time = gains.header.dt.lossy_into();
+    Some(value!(dt * (-1.0 / ad.ln()), ms))
+}
+
 /// Score the gains of `fit`'s `group` front (the [`Job::Front`]); writes and
 /// returns its `scores.json`.
 #[tauri::command]
@@ -2274,6 +2303,25 @@ mod tests {
     use super::*;
 
     const ALL: FlickFeedback = FlickFeedback { p: true, i: true, d: true };
+
+    #[test]
+    fn motor_response_is_the_decay_time_constant_at_hover() {
+        use whippyflight_control::gains::spec::BlobSpec;
+        use whippyflight_control::gains::{REF_MOTOR_SLOTS, REF_MOTOR_WIDTH};
+        let mut spec = BlobSpec::new(2);
+        for g in 0..2 {
+            for m in 0..4 {
+                spec.ref_motor[g * REF_MOTOR_WIDTH + m * REF_MOTOR_SLOTS + 3] = 0.99;
+            }
+        }
+        let blob = spec.encode();
+        assert_eq!(motor_response(&load_blob_bytes(Path::new("g"), &blob).unwrap()), None);
+        spec.hover[0] = 300.0;
+        let blob = spec.encode();
+        let tau = motor_response(&load_blob_bytes(Path::new("g"), &blob).unwrap()).unwrap();
+        let want = -f64::from(spec.dt) / 0.99f64.ln() * 1000.0;
+        assert!((tau - want).abs() < 1e-3 * want, "{tau} ms vs {want} ms");
+    }
 
     #[test]
     fn resolves_only_pipeline_files() {
