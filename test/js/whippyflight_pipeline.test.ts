@@ -267,7 +267,10 @@ describe("WhippyFlight pipeline flight selection", () => {
         const { store, pipeline } = setup();
         store.env = { pythonVersion: "3.12", missingModules: ["whippyflight"], hasMatplotlib: false };
         await pipeline.refreshWorkspace();
-        expect(pipeline.currentStep.value).toBe("setup");
+        // Only the plots need Python.
+        expect(pipeline.currentStep.value).not.toBe("setup");
+        expect(pipeline.plotsReady.value).toBe(false);
+        const jobs = disk.jobs.length;
 
         // A failed install keeps pip's output to read.
         vi.mocked(pipelineIo.setupPython).mockImplementationOnce(async (_python, onOutput) => {
@@ -278,7 +281,7 @@ describe("WhippyFlight pipeline flight selection", () => {
         expect(store.error).toBe("installing the packages failed (exit code 1)");
         expect(store.output.map((l) => l.line)).toEqual(["ERROR: No matching distribution"]);
         expect(store.settings.python).toBe("python3");
-        expect(disk.jobs).toEqual([]);
+        expect(disk.jobs.length).toBe(jobs);
 
         vi.mocked(pipelineIo.checkEnv).mockResolvedValueOnce({
             pythonVersion: "3.12",
@@ -290,9 +293,7 @@ describe("WhippyFlight pipeline flight selection", () => {
         expect(store.error).toBe("");
         expect(store.settings.python).toBe("/data/whippyflight-python/bin/python3");
         expect(pipelineIo.checkEnv).toHaveBeenLastCalledWith({ python: "/data/whippyflight-python/bin/python3" });
-        // With the packages in place, the logs are read.
-        expect(disk.jobs.map((j) => j.kind)).toEqual(["scan"]);
-        expect(pipeline.currentStep.value).toBe("fit");
+        expect(pipeline.plotsReady.value).toBe(true);
     });
 
     it("keeps one fit per selection and computes gains from the one shown", async () => {

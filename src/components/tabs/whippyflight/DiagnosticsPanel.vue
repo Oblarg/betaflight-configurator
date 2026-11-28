@@ -69,10 +69,10 @@
                 kind="scatter"
                 :title="$t('whippyflightChartScatter')"
                 :x-label="
-                    $t('whippyflightMeasuredUnit', { unit: axisData.unit, interpolation: { escapeValue: false } })
+                    $t('whippyflightPredictedUnit', { unit: axisData.unit, interpolation: { escapeValue: false } })
                 "
-                :x="axisData.scatter.measured"
-                :a="axisData.scatter.predicted"
+                :x="axisData.scatter.predicted"
+                :a="axisData.scatter.measured"
             />
             <DiagnosticChart
                 kind="histogram"
@@ -147,10 +147,6 @@ function describeWarning(warning: DiagnosticsWarning): string {
     }
     if (warning.code === "pairing_mismatch") {
         params.axes = warning.axes.map((axis) => t(`whippyflightAxis_${axis}`)).join(", ");
-    }
-    if (warning.code === "uncertain_coefficient") {
-        params.rel_se = (warning.rel_se * 100).toFixed(1);
-        params.limit = (warning.limit * 100).toFixed(0);
     }
     return t(`whippyflightWarning_${warning.code}`, params);
 }

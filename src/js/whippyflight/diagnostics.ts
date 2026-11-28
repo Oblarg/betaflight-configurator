@@ -19,7 +19,7 @@
  * If not, see <http://www.gnu.org/licenses/>.
  */
 
-/** The fit-quality diagnostics `fit_model.py fit --diagnostics` writes (fit_diagnostics.py). */
+/** The fit-quality diagnostics the fit writes next to its coefficients. */
 
 export const DIAGNOSTICS_AXES = ["yaw", "pitch", "roll", "motors"] as const;
 export type DiagnosticsAxis = (typeof DIAGNOSTICS_AXES)[number];
@@ -59,7 +59,6 @@ export interface FlightDiagnostics {
 export type DiagnosticsWarning =
     | { code: "low_r2"; axis: DiagnosticsAxis; value: number; limit: number }
     | { code: "overfit"; axis: DiagnosticsAxis; r2: number; heldout_r2: number }
-    | { code: "uncertain_coefficient"; axis: DiagnosticsAxis; name: string; rel_se: number; limit: number }
     | { code: "pairing_mismatch"; flight: string; axes: string[] }
     | { code: "little_data"; kept_s: number; limit: number };
 

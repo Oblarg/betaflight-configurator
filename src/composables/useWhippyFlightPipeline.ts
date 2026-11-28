@@ -104,6 +104,8 @@ export function describeError(error: unknown): string {
 export interface WhippyFlightPipeline {
     isDesktop: boolean;
     toolchainReady: ComputedRef<boolean>;
+    /** Whether plots can be saved as images: Python with the plot packages and matplotlib. */
+    plotsReady: ComputedRef<boolean>;
     flashUsed: ComputedRef<number>;
     currentStep: ComputedRef<FlowStep>;
     /** Every scanned flight in the working directory. */
@@ -179,6 +181,7 @@ export function useWhippyFlightPipeline(): WhippyFlightPipeline {
     const toolchain = (): Toolchain => ({ python: store.settings.python });
 
     const toolchainReady = computed(() => !!store.env?.pythonVersion && !store.env.missingModules.length);
+    const plotsReady = computed(() => toolchainReady.value && !!store.env?.hasMatplotlib);
 
     const flashUsed = computed(() => fcStore.dataflash?.usedSize ?? 0);
 
@@ -187,7 +190,7 @@ export function useWhippyFlightPipeline(): WhippyFlightPipeline {
 
     const currentStep = computed<FlowStep>(() => {
         const ws = store.workspace;
-        if (!toolchainReady.value || !store.settings.workdir || !ws) {
+        if (!store.settings.workdir || !ws) {
             return "setup";
         }
         if (!flights.value.some((flight) => flight.usable)) {
@@ -330,7 +333,6 @@ export function useWhippyFlightPipeline(): WhippyFlightPipeline {
             store.settings.python = await setupPythonEnv(store.settings.python, store.appendOutput);
             await checkEnvironment();
         });
-        await scanLogs();
     }
 
     async function chooseWorkdir(): Promise<void> {
@@ -356,7 +358,7 @@ export function useWhippyFlightPipeline(): WhippyFlightPipeline {
             const name = logFileName(fcStore.config.craftName || fcStore.config.name || "", new Date());
             await writeFile(store.settings.workdir, `logs/${name}`, bytes);
             if (isMspCliSupported()) {
-                // fit_model checks the motor layout against a dump; `diff` omits the default mixer.
+                // The fit checks the motor layout against a dump; `diff` omits the default mixer.
                 const dump = await sendCli("dump", { timeoutMs: DUMP_TIMEOUT_MS }).catch(() => null);
                 if (dump?.length) {
                     await writeFile(store.settings.workdir, CLI_DUMP_FILE, new TextEncoder().encode(dump.join("\n")));
@@ -411,9 +413,9 @@ export function useWhippyFlightPipeline(): WhippyFlightPipeline {
         }
     }
 
-    /** Index logs that are new or changed; a no-op when every log is scanned or Python isn't set up. */
+    /** Index logs that are new or changed; a no-op when every log is scanned. */
     function scanLogs(): Promise<void> {
-        if (!unscanned.value.length || !toolchainReady.value) {
+        if (!unscanned.value.length || !store.settings.workdir) {
             return Promise.resolve();
         }
         return step("scan", async () => {
@@ -596,7 +598,7 @@ export function useWhippyFlightPipeline(): WhippyFlightPipeline {
     async function extractNoise(fit: string | null | undefined): Promise<void> {
         const entry = store.workspace?.fits.find((f) => f.id === fit);
         const flights = fit ? store.fitDiagnostics[fit]?.diagnostics.flights : undefined;
-        if (!fit || !entry || entry.hasNoise || !flights?.length || !toolchainReady.value) {
+        if (!fit || !entry || entry.hasNoise || !flights?.length) {
             return;
         }
         const longest = flights.reduce((a, b) => (b.kept_s > a.kept_s ? b : a));
@@ -682,6 +684,7 @@ export function useWhippyFlightPipeline(): WhippyFlightPipeline {
     return {
         isDesktop,
         toolchainReady,
+        plotsReady,
         flashUsed,
         currentStep,
         flights,

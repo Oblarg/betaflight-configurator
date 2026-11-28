@@ -27,7 +27,7 @@ import { crc32 } from "./protocol";
 /** Longest fit directory name before the flight list is abbreviated. */
 const MAX_FIT_ID = 96;
 
-/** A flight in the working directory: `spec` is what fit_model.py takes, `<log>#<n>`. */
+/** A flight in the working directory: `spec` is what the fit takes, `<log>#<n>`. */
 export interface Flight {
     log: string;
     spec: string;

@@ -37,6 +37,8 @@ export const CONTROLLER_SETTINGS = {
     brakeMargin: { name: "whippyflight_brake_margin", reboot: false },
     /** Longest ramp, ms, over lost RX packets to the next one. */
     dropoutRampMs: { name: "whippyflight_dropout_ramp_ms", reboot: false },
+    /** Interpolate the gains in full every loop rather than over two. */
+    scheduleEveryTick: { name: "whippyflight_schedule_every_tick", reboot: false },
     /** Mechanical rev/s: WhippyFlight's idle and the lowest speed it schedules gains at. */
     idleRps: { name: "whippyflight_idle_rps", reboot: false },
     motorPoles: { name: "motor_poles", reboot: true },

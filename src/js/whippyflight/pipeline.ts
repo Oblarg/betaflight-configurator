@@ -97,7 +97,7 @@ export interface Workspace {
     flickPlots: string[];
 }
 
-/** One log in a blackbox file, as `fit_model.py flights` reports it. */
+/** One log in a blackbox file, as the flight index reports it. */
 export interface FlightEntry {
     /** 1-based position in its file. */
     index: number;

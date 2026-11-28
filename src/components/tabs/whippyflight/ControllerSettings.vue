@@ -101,6 +101,12 @@
                     <span class="text-xs text-dimmed">{{ $t("whippyflightDropoutRampHint") }}</span>
                 </template>
 
+                <template v-if="has.scheduleEveryTick">
+                    <span class="text-dimmed">{{ $t("whippyflightScheduleEveryTick") }}</span>
+                    <USwitch v-model="draft.scheduleEveryTick" size="sm" :disabled="saving" />
+                    <span class="text-xs text-dimmed">{{ $t("whippyflightScheduleEveryTickHint") }}</span>
+                </template>
+
                 <template v-if="has.idleRps">
                     <span class="text-dimmed">{{ $t("whippyflightIdleSpeed") }}</span>
                     <div class="flex items-center gap-1">
@@ -202,6 +208,7 @@ interface Draft {
     vbatLpfHz: number;
     brakeMargin: number;
     dropoutRampMs: number;
+    scheduleEveryTick: boolean;
     idleRps: number;
     motorPoles: number;
     logTelemetry: boolean;
@@ -209,7 +216,7 @@ interface Draft {
 }
 
 /** Settings shown as switches, which have no bounds to read. */
-const SWITCHES: ControllerSettingKey[] = ["enabled", "logTelemetry", "logAccel"];
+const SWITCHES: ControllerSettingKey[] = ["enabled", "scheduleEveryTick", "logTelemetry", "logAccel"];
 
 /** The FC's values as read, by firmware name; null for a setting this build lacks. */
 const values = ref<Record<string, string | null>>({});
@@ -221,6 +228,7 @@ const draft = reactive<Draft>({
     vbatLpfHz: 0,
     brakeMargin: 0,
     dropoutRampMs: 0,
+    scheduleEveryTick: false,
     idleRps: 0,
     motorPoles: 14,
     logTelemetry: false,
@@ -245,6 +253,7 @@ function stored(): Draft {
         vbatLpfHz: num("vbatLpfHz"),
         brakeMargin: num("brakeMargin"),
         dropoutRampMs: num("dropoutRampMs"),
+        scheduleEveryTick: values.value[CONTROLLER_SETTINGS.scheduleEveryTick.name] === "ON",
         idleRps: num("idleRps"),
         motorPoles: num("motorPoles"),
         logTelemetry: values.value[CONTROLLER_SETTINGS.logTelemetry.name] === WHIPPYFLIGHT_DEBUG_MODE,
@@ -266,6 +275,7 @@ function asSettings(d: Draft): Record<ControllerSettingKey, string | number> {
         vbatLpfHz: d.vbatLpfHz ?? 0,
         brakeMargin: d.brakeMargin ?? 0,
         dropoutRampMs: d.dropoutRampMs ?? 0,
+        scheduleEveryTick: d.scheduleEveryTick ? "ON" : "OFF",
         idleRps: d.idleRps ?? 0,
         motorPoles: d.motorPoles,
         logTelemetry: d.logTelemetry ? WHIPPYFLIGHT_DEBUG_MODE : otherDebugMode.value || "NONE",

@@ -42,10 +42,11 @@ tauri-plugin-fs = "2"
 
 # The WhippyFlight controller and its nonlinear plant, to fly computed gains through
 # stick flicks before they are uploaded, and the gain design that computes them
-# (src/whippyflight.rs).
+# (src/whippyflight.rs), and the plant fit from the flight logs.
 whippyflight-control = { version = "0.1.0", features = ["std"] }
 whippyflight-sim = "0.1.0"
 whippyflight-design = "0.1.0"
+whippyflight-fit = "0.1.0"
 whippyunits = "0.3.5"
 bytemuck = "1"
 
@@ -69,7 +70,7 @@ tauri-plugin-blec = { git = "https://github.com/MnlPhlp/tauri-plugin-blec", rev 
 uuid = "1"
 tokio = { version = "1", features = ["sync", "time"] }
 
-# The flick simulation and the gain computation are numeric loops that crawl unoptimized;
+# The flick simulation, the gain computation and the fit are numeric loops that crawl unoptimized;
 # these are optimized in dev builds too.
 [profile.dev.package.whippyflight-control]
 opt-level = 3
@@ -79,6 +80,11 @@ debug-assertions = false
 [profile.dev.package.whippyflight-design]
 opt-level = 3
 debug-assertions = false
+[profile.dev.package.whippyflight-fit]
+opt-level = 3
+debug-assertions = false
+[profile.dev.package.rustfft]
+opt-level = 3
 [profile.dev.package.whippyunits]
 opt-level = 3
 [profile.dev.package.whippyalgebra]
@@ -95,6 +101,7 @@ debug-assertions = false
 whippyflight-control = { path = "../../whippyflight/crates/whippyflight-control" }
 whippyflight-sim = { path = "../../whippyflight/crates/whippyflight-sim" }
 whippyflight-design = { path = "../../whippyflight/crates/whippyflight-design" }
+whippyflight-fit = { path = "../../whippyflight/crates/whippyflight-fit" }
 
 [features]
 default = ["custom-protocol"]

@@ -572,6 +572,10 @@
     "whippyflightBrakeMarginHint": {
         "message": "How much gentler than its jerk limit the stick target eases onto where the stick stopped, in percent. Raise it if the quad overshoots the end of fast rolls and flips because it can't brake as hard as its fit says; the target then starts slowing earlier. 0 brakes at the full limit. Default 0."
     },
+    "whippyflightScheduleEveryTick": { "message": "Gains every loop" },
+    "whippyflightScheduleEveryTickHint": {
+        "message": "Interpolate the gain table in full every loop instead of spreading it over two. Only for flight controllers with the time to at their loop rate; check the CPU load with the CLI's tasks command."
+    },
     "whippyflightDropoutRamp": { "message": "Dropout smoothing" },
     "whippyflightDropoutRampHint": {
         "message": "After lost radio packets, the stick ramps to the next packet over the time the lost ones spanned, up to this long, instead of jumping to it. Off (0) jumps. Default 12 ms."
@@ -637,16 +641,19 @@
     "whippyflightChoose": { "message": "Choose…" },
     "whippyflightPythonFound": { "message": "Python {{version}} with the required packages." },
     "whippyflightPythonMissing": {
-        "message": "Python could not be started. Install Python 3.11 or newer from python.org, then press Set up."
+        "message": "Python could not be started; it is needed only to save plots as images. Install Python 3.11 or newer from python.org, then press Set up."
     },
     "whippyflightModulesMissing": {
-        "message": "Python {{version}} is missing packages: {{modules}}. Press Set up to install them in an environment of their own, or choose an interpreter they are installed in."
+        "message": "Python {{version}} is missing packages: {{modules}}, needed to save plots as images. Press Set up to install them in an environment of their own, or choose an interpreter they are installed in."
     },
     "whippyflightSetupPython": { "message": "Set up" },
     "whippyflightSetupPythonHint": {
-        "message": "Make a Python environment for WhippyFlight in the app's data folder, install its packages from PyPI, and use it. Needs Python 3.11 or newer, from python.org or Homebrew. Press again to reinstall."
+        "message": "Make a Python environment for WhippyFlight's plots in the app's data folder, install its packages from PyPI, and use it. Needs Python 3.11 or newer, from python.org or Homebrew. Press again to reinstall."
     },
     "whippyflightBusy_setup": { "message": "Setting up Python…" },
+    "whippyflightPlotsNeedPython": {
+        "message": "Saving plots as images needs Python with WhippyFlight's packages; press Set up. The charts below still work."
+    },
     "whippyflightNoMatplotlib": {
         "message": "matplotlib is not installed, so plots can't be saved as images; the charts below still work."
     },
@@ -708,14 +715,14 @@
     "whippyflightChartExcerpt": { "message": "Most excited {{seconds}} s of {{flight}}" },
     "whippyflightChartExcerptWindow": { "message": "Most excited window of {{flight}}" },
     "whippyflightExcerptSeconds": { "message": "s (gaps: samples left out of the fit)" },
-    "whippyflightChartScatter": { "message": "Predicted against measured" },
+    "whippyflightChartScatter": { "message": "Measured against predicted" },
     "whippyflightChartResiduals": { "message": "Residuals" },
     "whippyflightFlickTime": { "message": "ms from stick start" },
     "whippyflightFlickOnset": { "message": "Onset" },
     "whippyflightFlickRelease": { "message": "Release" },
     "whippyflightMeasured": { "message": "Measured" },
     "whippyflightPredicted": { "message": "Predicted" },
-    "whippyflightMeasuredUnit": { "message": "Measured ({{unit}})" },
+    "whippyflightPredictedUnit": { "message": "Predicted ({{unit}})" },
     "whippyflightResidualUnit": { "message": "Residual ({{unit}})" },
     "whippyflightFlights": { "message": "Flights ({{kept}} s used)" },
     "whippyflightFlight": { "message": "Flight" },
@@ -726,9 +733,6 @@
     },
     "whippyflightWarning_overfit": {
         "message": "{{axis}} predicts unseen data much worse than the data it was fitted on (R² {{r2}}, held out {{heldout_r2}}): fly more of that axis."
-    },
-    "whippyflightWarning_uncertain_coefficient": {
-        "message": "{{axis}} {{name}} is uncertain (±{{rel_se}}%, want under {{limit}}%)."
     },
     "whippyflightWarning_pairing_mismatch": {
         "message": "{{flight}}: {{axes}} is best explained by a different motor pairing; check the motor order."

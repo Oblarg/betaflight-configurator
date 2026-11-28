@@ -36,7 +36,7 @@
                         <UInput v-model="store.settings.python" size="xs" class="font-mono" @change="checkEnv" />
                         <UButton
                             size="xs"
-                            :variant="pipeline.toolchainReady.value ? 'outline' : 'solid'"
+                            variant="outline"
                             :label="$t('whippyflightSetupPython')"
                             :title="$t('whippyflightSetupPythonHint')"
                             :disabled="!!store.busy && store.busy !== 'setup'"
@@ -63,10 +63,10 @@
                         </div>
                     </div>
                     <div v-if="store.env" class="text-xs flex flex-col gap-0.5">
-                        <span v-if="!store.env.pythonVersion" class="text-error">
+                        <span v-if="!store.env.pythonVersion" class="text-dimmed">
                             {{ $t("whippyflightPythonMissing") }}
                         </span>
-                        <span v-else-if="store.env.missingModules.length" class="text-error">
+                        <span v-else-if="store.env.missingModules.length" class="text-dimmed">
                             {{
                                 $t("whippyflightModulesMissing", {
                                     version: store.env.pythonVersion,
@@ -166,7 +166,7 @@
                             icon="i-lucide-images"
                             :label="$t('whippyflightSavePlots')"
                             :title="plotsHint"
-                            :disabled="!canWork || !store.diagnostics || !store.env?.hasMatplotlib"
+                            :disabled="!canWork || !store.diagnostics || !pipeline.plotsReady.value"
                             :loading="store.busy === 'plots'"
                             @click="pipeline.savePlots('fit')"
                         />
@@ -233,7 +233,7 @@
                             icon="i-lucide-images"
                             :label="$t('whippyflightSavePlots')"
                             :title="gainPlotsHint"
-                            :disabled="!canWork || !store.env?.hasMatplotlib"
+                            :disabled="!canWork || !pipeline.plotsReady.value"
                             :loading="store.busy === 'plots'"
                             @click="pipeline.savePlots('gains')"
                         />
@@ -479,11 +479,12 @@ const { addInterval } = useInterval();
 const connectionStore = useConnectionStore();
 const connected = computed(() => connectionStore.connectionValid);
 const canWork = computed(() => !store.busy && pipeline.currentStep.value !== "setup");
-const plotsHint = computed(() =>
-    t(store.env?.hasMatplotlib ? "whippyflightSavePlotsHint" : "whippyflightNoMatplotlib"),
+const plotsMissing = computed(() =>
+    pipeline.toolchainReady.value ? "whippyflightNoMatplotlib" : "whippyflightPlotsNeedPython",
 );
+const plotsHint = computed(() => t(pipeline.plotsReady.value ? "whippyflightSavePlotsHint" : plotsMissing.value));
 const gainPlotsHint = computed(() =>
-    t(store.env?.hasMatplotlib ? "whippyflightSaveGainPlotsHint" : "whippyflightNoMatplotlib"),
+    t(pipeline.plotsReady.value ? "whippyflightSaveGainPlotsHint" : plotsMissing.value),
 );
 const canImport = computed(() => !store.busy && !!store.settings.workdir);
 

@@ -1,17 +1,18 @@
 //! WhippyFlight tuning pipeline for the WhippyFlight tab.
 //!
-//! The regression, noise, log and plot tools (`whippyflight_betaflight.*`,
-//! `whippyflight.plot_*`) are modules of the whippyflight packages installed in
-//! the user-chosen interpreter. The gains and the front of their LQR weights
-//! are computed in process (whippyflight-design). The webview never supplies a
+//! The flight index, the fit and its diagnostics, and the sensor noise are
+//! computed in process (whippyflight-fit), as are the gains and the front of
+//! their LQR weights (whippyflight-design). The plot tools
+//! (`whippyflight_betaflight.*`, `whippyflight.plot_*`) are modules of the
+//! whippyflight packages installed in the user-chosen interpreter. The webview never supplies a
 //! command line: it names a job and its typed parameters, and the arguments are
 //! built here. Every file the pipeline reads or writes sits at a fixed path
 //! inside one working directory:
 //!
 //! ```text
 //! <workdir>/logs/*.bbl          flight logs pulled from the FC
-//! <workdir>/flights.json        the flights in each log (`fit_model flights`)
-//! <workdir>/cli_dump.txt        `dump`, for fit_model's motor-layout check
+//! <workdir>/flights.json        the flights in each log
+//! <workdir>/cli_dump.txt        `dump`, for the fit's motor-layout check
 //! <workdir>/fits/<fit>/         one fit per selection of flights:
 //!     coefficients.json, diagnostics.json, plots/*.png, noise.bin, and
 //!     front/ and yaw_front/: gains over a grid of pitch/roll's and of yaw's
@@ -24,7 +25,7 @@
 //!     gains/plots/occupancy/ that fit's flights' time there
 //! ```
 //!
-//! Script and gain-computation output is streamed line by line on the
+//! Script, fit and gain-computation output is streamed line by line on the
 //! `whippyflight-output` event. The flicks are flown here, in process, by the
 //! controller crate itself.
 
@@ -119,9 +120,7 @@ mod plain {
     }
 }
 
-/// The whippyflight packages' tools, run as modules of the toolchain's Python: the
-/// plot tools are firmware-neutral, the fit, noise and log tools Betaflight's.
-const FIT_MODULE: &str = "whippyflight_betaflight.fit_model";
+/// The whippyflight packages' plot tools, run as modules of the toolchain's Python.
 const LOGS_DIR: &str = "logs";
 const FLIGHT_INDEX: &str = "flights.json";
 const CLI_DUMP: &str = "cli_dump.txt";
@@ -139,10 +138,11 @@ const FLICK_PLOT_MODULE: &str = "whippyflight.plot_flicks";
 const GAIN_PLOTS_DIR: &str = "gains/plots/surfaces";
 const GAIN_PLOT_MODULE: &str = "whippyflight.plot_gains";
 const OCCUPANCY_PLOTS_DIR: &str = "gains/plots/occupancy";
+/// The gains fit's flights' gated motor speeds (whippyflight_fit::occupancy), in OCCUPANCY_PLOTS_DIR.
+const OCCUPANCY_SPEEDS: &str = "speeds.bin";
 const OCCUPANCY_PLOT_MODULE: &str = "whippyflight_betaflight.plot_occupancy";
 const FIT_PLOT_MODULE: &str = "whippyflight_betaflight.fit_diagnostics";
-const NOISE_MODULE: &str = "whippyflight_betaflight.extract_noise";
-/// A fit's sensor noise (extract_noise), and its window and BF's roughness there.
+/// A fit's sensor noise, and its window and BF's roughness there.
 const NOISE: &str = whippyflight_sim::noise::NOISE_FILE;
 const NOISE_INFO: &str = whippyflight_sim::noise::NOISE_INFO;
 /// A fit's Pareto fronts, pitch/roll's and yaw's: the blobs over a grid of the
@@ -341,7 +341,7 @@ impl FrontGroup {
     }
 }
 
-/// The flights a fit was made from (fit_model's `fit.sources`), as `<log>[#n]` in `logs/`.
+/// The flights a fit was made from (its `fit.sources`), as `<log>[#n]` in `logs/`.
 fn fit_flights(coefficients: &Path) -> Result<Vec<String>, String> {
     #[derive(Deserialize)]
     struct Coefficients {
@@ -442,7 +442,7 @@ fn plain_name(name: &str) -> Result<&str, String> {
         .ok_or_else(|| format!("invalid file name: {name}"))
 }
 
-/// A FIT_SCRIPT flight spec: a log name, optionally `#<n>` with n ≥ 1.
+/// A flight spec: a log name, optionally `#<n>` with n ≥ 1.
 fn flight_spec(spec: &str) -> Result<(&str, Option<u32>), String> {
     let (name, index) = match spec.rsplit_once('#') {
         Some((name, text)) => {
@@ -550,77 +550,18 @@ fn grid_spec(grid: &Grid) -> Result<whippyflight_design::blob::GridSpec, String>
     Ok(whippyflight_design::blob::GridSpec { resolution: grid.resolution.into(), idle: grid.idle_rps })
 }
 
+/// A flight spec as a path the fit reads: `<workdir>/logs/<log>[#n]`.
+fn flight_path(dir: &Path, spec: &str) -> Result<String, String> {
+    let (name, index) = flight_spec(spec)?;
+    let path = dir.join(LOGS_DIR).join(name).to_string_lossy().into_owned();
+    Ok(index.map_or(path.clone(), |n| format!("{path}#{n}")))
+}
+
 fn job_args(dir: &Path, job: &Job) -> Result<Vec<String>, String> {
     let text = |path: PathBuf| path.to_string_lossy().into_owned();
-    let log = |name: &str| -> Result<String, String> {
-        Ok(text(dir.join(LOGS_DIR).join(plain_name(name)?)))
-    };
     match job {
-        Job::Scan { logs } => {
-            if logs.is_empty() {
-                return Err("no logs to scan".into());
-            }
-            let mut args = module(FIT_MODULE);
-            args.push("flights".into());
-            for name in logs {
-                args.push(log(name)?);
-            }
-            args.extend(["-o".into(), text(dir.join(FLIGHT_INDEX))]);
-            Ok(args)
-        }
-        Job::Fit { flights, drag, fit } => {
-            if flights.is_empty() {
-                return Err("no flights to fit".into());
-            }
-            if !matches!(drag.as_str(), "auto" | "on" | "off") {
-                return Err(format!("invalid drag mode: {drag}"));
-            }
-            let mut args = module(FIT_MODULE);
-            args.push("fit".into());
-            for spec in flights {
-                let (name, index) = flight_spec(spec)?;
-                let path = log(name)?;
-                args.push(index.map_or(path.clone(), |n| format!("{path}#{n}")));
-            }
-            let out = dir.join(FITS_DIR).join(plain_name(fit)?);
-            // A stale diagnostics.json or plot must not outlive the fit it described.
-            let _ = std::fs::remove_dir_all(&out);
-            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-            args.extend([
-                "-o".into(),
-                text(out.join(COEFFICIENTS)),
-                "--diagnostics".into(),
-                text(out.join(DIAGNOSTICS)),
-                "--drag".into(),
-                drag.clone(),
-            ]);
-            if dir.join(CLI_DUMP).is_file() {
-                args.extend(["--dump".into(), text(dir.join(CLI_DUMP))]);
-            }
-            Ok(args)
-        }
-        Job::Gen { .. } | Job::Front { .. } => Err("gains are computed in process".into()),
-        Job::Noise { fit, flight } => {
-            let out = dir.join(FITS_DIR).join(plain_name(fit)?);
-            if !out.is_dir() {
-                return Err(format!("no fit {fit}"));
-            }
-            let (name, index) = flight_spec(flight)?;
-            let path = log(name)?;
-            let mut args = module(NOISE_MODULE);
-            args.extend([
-                index.map_or(path.clone(), |n| format!("{path}#{n}")),
-                text(out.join(NOISE)),
-                "--json".into(),
-                text(out.join(NOISE_INFO)),
-            ]);
-            // The fit's model takes the motion it explains out, its diagnostics place the splits.
-            for (flag, file) in [("--fit", COEFFICIENTS), ("--diagnostics", DIAGNOSTICS)] {
-                if out.join(file).is_file() {
-                    args.extend([flag.into(), text(out.join(file))]);
-                }
-            }
-            Ok(args)
+        Job::Scan { .. } | Job::Fit { .. } | Job::Noise { .. } | Job::Gen { .. } | Job::Front { .. } => {
+            Err("computed in process".into())
         }
         Job::FitPlots { fit } => {
             let out = dir.join(FITS_DIR).join(plain_name(fit)?);
@@ -657,14 +598,21 @@ fn job_args(dir: &Path, job: &Job) -> Result<Vec<String>, String> {
             let fit = std::fs::read_to_string(dir.join(GAINS_FIT))
                 .map_err(|_| "the gains don't record the fit they came from".to_string())?;
             let coefficients = dir.join(FITS_DIR).join(plain_name(fit.trim())?).join(COEFFICIENTS);
-            let _ = std::fs::remove_dir_all(dir.join(OCCUPANCY_PLOTS_DIR));
-            let mut args = module(OCCUPANCY_PLOT_MODULE);
-            args.extend([text(dir.join(GAINS)), text(dir.join(OCCUPANCY_PLOTS_DIR))]);
-            for spec in fit_flights(&coefficients)? {
-                let (name, index) = flight_spec(&spec)?;
-                let path = log(name)?;
-                args.push(index.map_or(path.clone(), |n| format!("{path}#{n}")));
+            let specs = fit_flights(&coefficients)?
+                .iter()
+                .map(|spec| flight_path(dir, spec))
+                .collect::<Result<Vec<_>, _>>()?;
+            let flights = whippyflight_fit::run::load_all(&specs, None, &whippyflight_fit::fit::Report::quiet())?;
+            if flights.is_empty() {
+                return Err("none of the gains fit's flights is usable".into());
             }
+            let out = dir.join(OCCUPANCY_PLOTS_DIR);
+            let _ = std::fs::remove_dir_all(&out);
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            let speeds = out.join(OCCUPANCY_SPEEDS);
+            std::fs::write(&speeds, whippyflight_fit::occupancy::speeds(&flights)).map_err(|e| e.to_string())?;
+            let mut args = module(OCCUPANCY_PLOT_MODULE);
+            args.extend([text(dir.join(GAINS)), text(out), text(speeds)]);
             Ok(args)
         }
     }
@@ -681,13 +629,95 @@ fn design_fit(dir: &Path, fit: &str) -> Result<(whippyflight_design::fit::Fit, P
 }
 
 fn in_process(job: &Job) -> bool {
-    matches!(job, Job::Gen { .. } | Job::Front { .. })
+    matches!(job, Job::Scan { .. } | Job::Fit { .. } | Job::Noise { .. } | Job::Gen { .. } | Job::Front { .. })
 }
 
-/// Run a gain computation job (see [`in_process`]), reporting through `control`.
+fn write_json(path: &Path, json: &whippyflight_fit::json::J) -> Result<(), String> {
+    std::fs::write(path, json.pretty()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn read_fit_json(path: &Path) -> Result<whippyflight_fit::json::J, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(whippyflight_fit::json::J::from_value(&value))
+}
+
+/// Run a fit job (see [`in_process`]), reporting through `report`.
+fn run_fit(dir: &Path, job: &Job, report: &whippyflight_fit::fit::Report) -> Result<(), String> {
+    use whippyflight_fit::{fit, frame, noise, run, scan};
+    match job {
+        Job::Scan { logs } => {
+            if logs.is_empty() {
+                return Err("no logs to scan".into());
+            }
+            let paths = logs
+                .iter()
+                .map(|name| Ok(dir.join(LOGS_DIR).join(plain_name(name)?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            let index_path = dir.join(FLIGHT_INDEX);
+            let existing = read_fit_json(&index_path).unwrap_or_else(|_| whippyflight_fit::json::J::obj());
+            let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+            write_json(&index_path, &scan::index(&paths, existing, report)?)
+        }
+        Job::Fit { flights, drag, fit } => {
+            if flights.is_empty() {
+                return Err("no flights to fit".into());
+            }
+            let specs = flights.iter().map(|spec| flight_path(dir, spec)).collect::<Result<Vec<_>, _>>()?;
+            let opts = run::Options {
+                drag: fit::DragMode::parse(drag)?,
+                dump: Some(dir.join(CLI_DUMP)).filter(|p| p.is_file()),
+                ..run::Options::default()
+            };
+            let out = dir.join(FITS_DIR).join(plain_name(fit)?);
+            // A stale diagnostics.json or plot must not outlive the fit it described.
+            let _ = std::fs::remove_dir_all(&out);
+            std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+            let result = run::fit_logs(&specs, &opts, report)?;
+            write_json(&out.join(COEFFICIENTS), &result.coefficients)?;
+            write_json(&out.join(DIAGNOSTICS), &result.diagnostics(report)?)
+        }
+        Job::Noise { fit, flight } => {
+            let out = dir.join(FITS_DIR).join(plain_name(fit)?);
+            if !out.is_dir() {
+                return Err(format!("no fit {fit}"));
+            }
+            let spec = flight_path(dir, flight)?;
+            let mut skipped = vec![];
+            let flights = whippyflight_fit::flight::load_flights(&spec, None, &mut skipped)?;
+            for line in &skipped {
+                (report.say)(line);
+            }
+            let flight = flights.first().ok_or_else(|| format!("{flight} has no usable flight"))?;
+            // The fit's model takes the motion it explains out, its diagnostics place the splits.
+            let coefficients = out.join(COEFFICIENTS);
+            let stored = coefficients
+                .is_file()
+                .then(|| fit::Stored::from_regressor_frame(&frame::regressor_frame(&read_fit_json(&coefficients)?)?))
+                .transpose()?;
+            let diagnostics = Some(out.join(DIAGNOSTICS)).filter(|p| p.is_file()).map(|p| read_fit_json(&p)).transpose()?;
+            let splits = diagnostics.as_ref().and_then(|d| d.get("noise_split_hz"));
+            (report.check)()?;
+            let noise = noise::extract(flight, stored.as_ref(), splits, &noise::Options::default())?;
+            for line in noise.summary() {
+                (report.say)(&line);
+            }
+            std::fs::write(out.join(NOISE), noise.bytes()).map_err(|e| e.to_string())?;
+            write_json(&out.join(NOISE_INFO), &noise.info(&spec))
+        }
+        _ => Err("not a fit job".into()),
+    }
+}
+
+/// Run an in-process job (see [`in_process`]), reporting through `control`.
 fn run_design(dir: &Path, job: &Job, control: &whippyflight_design::par::Control) -> Result<(), String> {
     use whippyflight_design::{blob, front};
     match job {
+        Job::Scan { .. } | Job::Fit { .. } | Job::Noise { .. } => {
+            let say = |line: &str| control.say(line);
+            let check = || control.check().map_err(|_| "cancelled".to_string());
+            run_fit(dir, job, &whippyflight_fit::fit::Report { say: &say, check: &check })
+        }
         Job::Gen { dt, fit, weights, grid } => {
             let (fit, fit_dir) = design_fit(dir, fit)?;
             let dt = loop_period(*dt, &fit)?;
@@ -942,9 +972,9 @@ fn run_streamed(
 
 /// The directory, in the app's data directory, of the Python environment `whippyflight_setup_python` makes.
 const PYTHON_ENV_DIR: &str = "whippyflight-python";
-/// What that environment installs from PyPI: the Betaflight tools, which pull in the gain tools,
-/// with their plots.
-const PYTHON_PACKAGES: &[&str] = &["whippyflight-betaflight[plots]==0.1.0"];
+/// What that environment installs from PyPI: the Betaflight plot tools, which pull in the gain
+/// tools, with their plots.
+const PYTHON_PACKAGES: &[&str] = &["whippyflight-betaflight[plots]==0.2.1"];
 /// The oldest Python the packages support.
 const PYTHON_MIN: (u32, u32) = (3, 11);
 
@@ -2326,15 +2356,12 @@ mod tests {
         std::fs::write(dir.join(GAINS_FIT), "a_1").unwrap();
         let coefficients = dir.join(FITS_DIR).join("a_1").join(COEFFICIENTS);
         std::fs::write(&coefficients, r#"{"fit": {"sources": ["logs/a.bbl#2", "logs\\b.bbl"]}}"#).unwrap();
-        let args = job_args(&dir, &Job::OccupancyPlots).unwrap();
+        let specs: Vec<String> =
+            fit_flights(&coefficients).unwrap().iter().map(|spec| flight_path(&dir, spec).unwrap()).collect();
         let logs = dir.join(LOGS_DIR);
-        assert_eq!(
-            args[4..],
-            [
-                format!("{}#2", logs.join("a.bbl").display()),
-                logs.join("b.bbl").display().to_string()
-            ]
-        );
+        assert_eq!(specs, [format!("{}#2", logs.join("a.bbl").display()), logs.join("b.bbl").display().to_string()]);
+        let missing = job_args(&dir, &Job::OccupancyPlots).unwrap_err();
+        assert!(missing.contains("a.bbl"), "{missing}");
         for bad in [r#"["elsewhere/a.bbl#1"]"#, r#"["logs/../a.bbl"]"#] {
             std::fs::write(&coefficients, format!(r#"{{"fit": {{"sources": {bad}}}}}"#)).unwrap();
             assert!(job_args(&dir, &Job::OccupancyPlots).is_err(), "{bad}");
@@ -2460,8 +2487,8 @@ mod tests {
         }
     }
 
-    /// Runs the real tools: WHIPPYFLIGHT_PYTHON (with the whippyflight packages) and
-    /// WHIPPYFLIGHT_LOG (a .bbl).
+    /// Runs the real pipeline: WHIPPYFLIGHT_PYTHON (with the whippyflight packages, for
+    /// the plots) and WHIPPYFLIGHT_LOG (a .bbl).
     #[test]
     #[ignore]
     fn fits_and_generates_gains() {

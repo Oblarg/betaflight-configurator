@@ -87,17 +87,17 @@ import { computed } from "vue";
 import * as d3 from "d3";
 
 /**
- * One fit-diagnostics chart: a measured/predicted time series, predicted against measured,
+ * One fit-diagnostics chart: a measured/predicted time series, measured against predicted,
  * or the residual histogram. Points are drawn as one path of tiny squares, which stays cheap
- * at the 1500 points fit_diagnostics.py samples.
+ * at the 1500 points the diagnostics sample.
  */
 const props = defineProps<{
     kind: "series" | "scatter" | "histogram";
     title: string;
     xLabel: string;
-    /** series: time; scatter: measured; histogram: bin edges. */
+    /** series: time; scatter: predicted; histogram: bin edges. */
     x: number[];
-    /** series: measured; scatter: predicted; histogram: counts. */
+    /** series: measured; scatter: measured; histogram: counts. */
     a: number[];
     /** series: predicted. */
     b?: number[];
