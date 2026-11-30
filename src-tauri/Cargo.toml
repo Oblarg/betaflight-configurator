@@ -46,7 +46,7 @@ tauri-plugin-fs = "2"
 whippyflight-control = { version = "0.2.0", features = ["std"] }
 whippyflight-sim = "0.2.0"
 whippyflight-design = "0.2.0"
-whippyflight-fit = "0.2.0"
+whippyflight-fit = "0.3.1"
 whippyunits = "0.3.5"
 bytemuck = "1"
 

@@ -28,6 +28,8 @@ export interface AxisDiagnostics {
     /** Of the measured quantity: rot/s² for the rate axes, V for motors. */
     unit: string;
     rows: number;
+    gate: number | null;
+    excitation: number | null;
     r2: number;
     heldout_r2: number | null;
     measured_std: number;
@@ -60,6 +62,8 @@ export type DiagnosticsWarning =
     | { code: "low_r2"; axis: DiagnosticsAxis; value: number; limit: number }
     | { code: "overfit"; axis: DiagnosticsAxis; r2: number; heldout_r2: number }
     | { code: "pairing_mismatch"; flight: string; axes: string[] }
+    | { code: "gate_unsettled"; axis: DiagnosticsAxis; gate: number }
+    | { code: "under_excited"; axis: DiagnosticsAxis; value: number; limit: number }
     | { code: "little_data"; kept_s: number; limit: number };
 
 export interface Diagnostics {

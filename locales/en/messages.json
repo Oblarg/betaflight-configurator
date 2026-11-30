@@ -747,6 +747,12 @@
     "whippyflightWarning_pairing_mismatch": {
         "message": "{{flight}}: {{axes}} is best explained by a different motor pairing; check the motor order."
     },
+    "whippyflightWarning_under_excited": {
+        "message": "{{axis}} wasn't flown hard enough: its moves stand only {{value}}× above hover turbulence (want at least {{limit}}×); fly sharper moves on that axis."
+    },
+    "whippyflightWarning_gate_unsettled": {
+        "message": "{{axis}}'s thrust estimate was still rising at the strictest gate, so it's likely too low: too few hard moves to outweigh the flight controller's corrections. Fly more flips or snaps on that axis."
+    },
     "whippyflightWarning_little_data": {
         "message": "Only {{kept_s}} s of usable flight; aim for at least {{limit}} s."
     },
